@@ -1,0 +1,112 @@
+/// FASTA and FASTQ reading. The reader walks one in-memory buffer and refills a caller-owned
+/// `Record`, so a file of a million reads does not allocate a million times.
+namespace gyrase.fastx
+
+/// A malformed file: which record (counted from 1) and what is wrong with it.
+@derive(Eq, Show)
+pub struct Bad { record: u64, why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Format { Fasta, Fastq }
+
+/// One sequence. `qual` is empty for FASTA. `name` is the whole header without `>` or `@`.
+pub struct Record {
+    name: std.bytes.Bytes,
+    seq: std.bytes.Bytes,
+    qual: std.bytes.Bytes,
+}
+
+pub fn Record.new() -> Record {
+    Record { name: std.bytes.Bytes.new(), seq: std.bytes.Bytes.new(), qual: std.bytes.Bytes.new() }
+}
+
+/// The header up to the first space or tab.
+pub fn Record.id(r: Record) -> [u8] {
+    let name = r.name.view_of()
+    let n = 0u64
+    while n < name.len() && name[n] != ' ' && name[n] != '\t' { n += 1 }
+    name[0..n]
+}
+
+/// Position in the buffer. `count` is how many records have been read.
+@derive(Copy)
+pub struct Cursor { at: u64, count: u64, format: Format }
+
+/// Finds the first record and decides the format from its first byte.
+/// An empty (or blank) file is a valid FASTA with no records.
+pub fn open(data: [u8]) -> Cursor fails { Bad } {
+    let at = skip_blank(data, 0)
+    if at >= data.len() { return Cursor { at, count: 0, format: .Fasta } }
+    if data[at] == '>' { return Cursor { at, count: 0, format: .Fasta } }
+    if data[at] == '@' { return Cursor { at, count: 0, format: .Fastq } }
+    fail Bad { record: 1, why: "expected '>' (FASTA) or '@' (FASTQ) at the start" }
+}
+
+fn skip_blank(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() && (data[at] == '\n' || data[at] == '\r' || data[at] == ' ' || data[at] == '\t') { at += 1 }
+    at
+}
+
+/// `end` moved left over trailing spaces and tabs.
+fn trim_end(data: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && (data[e - 1] == ' ' || data[e - 1] == '\t') { e -= 1 }
+    e
+}
+
+/// Reads the next record into `rec`. Returns false at the end of the buffer.
+pub fn next(data: [u8], mut cur: Cursor, mut rec: Record) -> bool fails { Bad } {
+    rec.name.clear()
+    rec.seq.clear()
+    rec.qual.clear()
+    let at = skip_blank(data, cur.at)
+    if at >= data.len() { cur.at = at; return false }
+    cur.count += 1
+    let n = cur.count
+    if cur.format == .Fasta {
+        if data[at] != '>' { fail Bad { record: n, why: "expected '>'" } }
+        let start = at + 1
+        let end = std.bytes.next_line(data, mut at)
+        rec.name.push_bytes(data[start..end])
+        while at < data.len() && data[at] != '>' {
+            let s = at
+            let e = std.bytes.next_line(data, mut at)
+            rec.seq.push_bytes(data[s..trim_end(data, s, e)])
+        }
+    } else {
+        if data[at] != '@' { fail Bad { record: n, why: "expected '@' (multi-line FASTQ is not supported)" } }
+        let start = at + 1
+        let end = std.bytes.next_line(data, mut at)
+        rec.name.push_bytes(data[start..end])
+        if at >= data.len() { fail Bad { record: n, why: "file ends before the sequence" } }
+        let s = at
+        let se = std.bytes.next_line(data, mut at)
+        rec.seq.push_bytes(data[s..trim_end(data, s, se)])
+        if at >= data.len() || data[at] != '+' { fail Bad { record: n, why: "expected '+' (truncated or multi-line FASTQ)" } }
+        let _ = std.bytes.next_line(data, mut at)
+        if at < data.len() {
+            let q = at
+            let qe = std.bytes.next_line(data, mut at)
+            rec.qual.push_bytes(data[q..trim_end(data, q, qe)])
+        }
+        if rec.qual.len() != rec.seq.len() { fail Bad { record: n, why: "sequence and quality lengths differ" } }
+    }
+    cur.at = at
+    true
+}
+
+/// Appends `seq` as FASTA, wrapped at `width` letters (0 means one line).
+pub fn write_fasta(name: [u8], seq: [u8], width: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('>')
+    out.push_bytes(name)
+    out.push_byte('\n')
+    let step = if width == 0 { std.num.max(seq.len(), 1) } else { width }
+    let at = 0u64
+    while at < seq.len() {
+        let end = std.num.min(at + step, seq.len())
+        out.push_bytes(seq[at..end])
+        out.push_byte('\n')
+        at = end
+    }
+}

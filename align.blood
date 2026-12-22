@@ -1,0 +1,204 @@
+/// Pairwise alignment with affine gaps (Gotoh). A gap of length n costs `open + n * extend`,
+/// the convention BLAST uses.
+namespace gyrase.align
+
+/// NCBI BLOSUM62, rows and columns in `ALPHABET` order.
+pub const ALPHABET: [u8; 24] = b"ARNDCQEGHILKMFPSTWYVBZX*"
+pub const BLOSUM62: [i32; 576] = [
+    4, -1, -2, -2, 0, -1, -1, 0, -2, -1, -1, -1, -1, -2, -1, 1, 0, -3, -2, 0, -2, -1, 0, -4,
+    -1, 5, 0, -2, -3, 1, 0, -2, 0, -3, -2, 2, -1, -3, -2, -1, -1, -3, -2, -3, -1, 0, -1, -4,
+    -2, 0, 6, 1, -3, 0, 0, 0, 1, -3, -3, 0, -2, -3, -2, 1, 0, -4, -2, -3, 3, 0, -1, -4,
+    -2, -2, 1, 6, -3, 0, 2, -1, -1, -3, -4, -1, -3, -3, -1, 0, -1, -4, -3, -3, 4, 1, -1, -4,
+    0, -3, -3, -3, 9, -3, -4, -3, -3, -1, -1, -3, -1, -2, -3, -1, -1, -2, -2, -1, -3, -3, -2, -4,
+    -1, 1, 0, 0, -3, 5, 2, -2, 0, -3, -2, 1, 0, -3, -1, 0, -1, -2, -1, -2, 0, 3, -1, -4,
+    -1, 0, 0, 2, -4, 2, 5, -2, 0, -3, -3, 1, -2, -3, -1, 0, -1, -3, -2, -2, 1, 4, -1, -4,
+    0, -2, 0, -1, -3, -2, -2, 6, -2, -4, -4, -2, -3, -3, -2, 0, -2, -2, -3, -3, -1, -2, -1, -4,
+    -2, 0, 1, -1, -3, 0, 0, -2, 8, -3, -3, -1, -2, -1, -2, -1, -2, -2, 2, -3, 0, 0, -1, -4,
+    -1, -3, -3, -3, -1, -3, -3, -4, -3, 4, 2, -3, 1, 0, -3, -2, -1, -3, -1, 3, -3, -3, -1, -4,
+    -1, -2, -3, -4, -1, -2, -3, -4, -3, 2, 4, -2, 2, 0, -3, -2, -1, -2, -1, 1, -4, -3, -1, -4,
+    -1, 2, 0, -1, -3, 1, 1, -2, -1, -3, -2, 5, -1, -3, -1, 0, -1, -3, -2, -2, 0, 1, -1, -4,
+    -1, -1, -2, -3, -1, 0, -2, -3, -2, 1, 2, -1, 5, 0, -2, -1, -1, -1, -1, 1, -3, -1, -1, -4,
+    -2, -3, -3, -3, -2, -3, -3, -3, -1, 0, 0, -3, 0, 6, -4, -2, -2, 1, 3, -1, -3, -3, -1, -4,
+    -1, -2, -2, -1, -3, -1, -1, -2, -2, -3, -3, -1, -2, -4, 7, -1, -1, -4, -3, -2, -2, -1, -2, -4,
+    1, -1, 1, 0, -1, 0, 0, 0, -1, -2, -2, 0, -1, -2, -1, 4, 1, -3, -2, -2, 0, 0, 0, -4,
+    0, -1, 0, -1, -1, -1, -1, -2, -2, -1, -1, -1, -1, -2, -1, 1, 5, -2, -2, 0, -1, -1, 0, -4,
+    -3, -3, -4, -4, -2, -2, -3, -2, -2, -3, -2, -3, -1, 1, -4, -3, -2, 11, 2, -3, -4, -3, -2, -4,
+    -2, -2, -2, -3, -2, -1, -2, -3, 2, -1, -1, -2, -1, 3, -3, -2, -2, 2, 7, -1, -3, -2, -1, -4,
+    0, -3, -3, -3, -1, -2, -2, -3, -3, 3, 1, -2, 1, -1, -2, -2, 0, -3, -1, 4, -3, -2, -1, -4,
+    -2, -1, 3, 4, -3, 0, 1, -1, 0, -3, -4, 0, -3, -3, -2, 0, -1, -4, -3, -3, 4, 1, -1, -4,
+    -1, 0, 0, 1, -3, 3, 4, -2, 0, -3, -3, 1, -1, -3, -1, 0, -1, -3, -2, -2, 1, 4, -1, -4,
+    0, -1, -1, -1, -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -2, 0, 0, -2, -1, -1, -1, -1, -1, -4,
+    -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, 1,
+]
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Global, Local }
+
+@derive(Copy)
+pub enum Scoring { Blosum62, Dna { same: i32, differ: i32 } }
+
+@derive(Copy)
+pub struct Options { mode: Mode, scoring: Scoring, open: i32, extend: i32 }
+
+@derive(Copy, Eq, Show)
+pub struct TooBig { cells: u64 }
+
+/// `cigar` uses `=` match, `X` mismatch, `I` only in the query, `D` only in the target.
+/// Ranges are 0-based and half-open.
+pub struct Alignment {
+    score: i32,
+    query_from: u64, query_to: u64,
+    target_from: u64, target_to: u64,
+    cigar: str,
+    same: u64, columns: u64,
+}
+
+/// The largest traceback table `align` will allocate: one byte per cell.
+pub const MAX_CELLS: u64 = 2000000000
+
+fn residue_index(b: u8) -> u64 {
+    let up = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    for i in 0..24u64 { if ALPHABET[i] == up { return i } }
+    22
+}
+
+/// Each residue as its row number in `BLOSUM62`. Letters the matrix lacks count as `X`.
+fn classes(seq: [u8]) -> Vec<u8> {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..256u64 { table[i] = residue_index(i.to_u8()).to_u8() }
+    let out = Vec.with_capacity<u8>(seq.len())
+    for b in seq { out.push(table[b.to_u64()]) }
+    out
+}
+
+fn upper(seq: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(seq.len())
+    for b in seq { out.push(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    out
+}
+
+const LOW: i32 = -1000000000
+// Traceback byte: low two bits say how the best cell was reached; two more say whether each gap
+// state was opened here or extended.
+const STOP: u8 = 0
+const DIAG: u8 = 1
+const DEL: u8 = 2
+const INS: u8 = 3
+const DEL_EXT: u8 = 4
+const INS_EXT: u8 = 8
+
+pub fn align(query: [u8], target: [u8], o: Options) -> Alignment fails { TooBig } {
+    let n = query.len()
+    let m = target.len()
+    let width = m + 1
+    let cells = (n + 1) * width
+    if cells > MAX_CELLS { fail TooBig { cells } }
+    let q = upper(query)
+    let t = upper(target)
+    let qc = classes(query)
+    let tc = classes(target)
+    let local = o.mode == .Local
+    let first = o.open + o.extend
+    let trace: Vec<u8> = std.bytes.Bytes.zeroed(cells).into_vec()
+    let best_row = Vec.with_capacity<i32>(width)
+    let ins_row = Vec.with_capacity<i32>(width)
+    best_row.push(0)
+    ins_row.push(LOW)
+    for j in 1..=m {
+        ins_row.push(LOW)
+        if local { best_row.push(0) } else {
+            best_row.push(0 - o.open - o.extend * j.to_i32())
+            trace[j] = if j > 1 { DEL | DEL_EXT } else { DEL }
+        }
+    }
+    let top = 0i32
+    let top_i = 0u64
+    let top_j = 0u64
+    for i in 1..=n {
+        let row = i * width
+        let diag = best_row[0]
+        if !local {
+            best_row[0] = 0 - o.open - o.extend * i.to_i32()
+            trace[row] = if i > 1 { INS | INS_EXT } else { INS }
+        }
+        let left = best_row[0]
+        let del = LOW
+        let qi = q[i - 1]
+        let base = qc[i - 1].to_u64() * 24
+        for j in 1..=m {
+            let mark = 0u8
+            let del_open = left - first
+            let del_more = del - o.extend
+            if del_more > del_open { del = del_more; mark = mark | DEL_EXT } else { del = del_open }
+            let up = best_row[j]
+            let ins_open = up - first
+            let ins_more = ins_row[j] - o.extend
+            let ins = ins_open
+            if ins_more > ins_open { ins = ins_more; mark = mark | INS_EXT }
+            ins_row[j] = ins
+            let pair = match o.scoring {
+                .Blosum62 => BLOSUM62[base + tc[j - 1].to_u64()],
+                .Dna { same, differ } => if qi == t[j - 1] { same } else { differ },
+            }
+            let h = diag + pair
+            let how = DIAG
+            if del > h { h = del; how = DEL }
+            if ins > h { h = ins; how = INS }
+            if local && h <= 0 { h = 0; how = STOP }
+            trace[row + j] = mark | how
+            diag = up
+            best_row[j] = h
+            left = h
+            if local && h > top { top = h; top_i = i; top_j = j }
+        }
+    }
+    if !local { top = best_row[m]; top_i = n; top_j = m }
+    walk_back(q, t, trace, top, top_i, top_j)
+}
+
+fn walk_back(q: [u8], t: [u8], trace: [u8], score: i32, end_i: u64, end_j: u64) -> Alignment {
+    let width = t.len() + 1
+    let ops: Vec<u8> = []
+    let i = end_i
+    let j = end_j
+    let state = STOP
+    let same = 0u64
+    while i > 0 || j > 0 {
+        let cell = trace[i * width + j]
+        if state == STOP {
+            let how = cell & 3
+            if how == STOP { break }
+            if how == DIAG {
+                i -= 1
+                j -= 1
+                if q[i] == t[j] { ops.push('='); same += 1 } else { ops.push('X') }
+            } else { state = how }
+        } else if state == DEL {
+            if cell & DEL_EXT == 0 { state = STOP }
+            ops.push('D')
+            j -= 1
+        } else {
+            if cell & INS_EXT == 0 { state = STOP }
+            ops.push('I')
+            i -= 1
+        }
+    }
+    ops.reverse()
+    Alignment {
+        score, query_from: i, query_to: end_i, target_from: j, target_to: end_j,
+        cigar: run_lengths(ops), same, columns: ops.len(),
+    }
+}
+
+fn run_lengths(ops: [u8]) -> str {
+    let s = ""
+    let i = 0u64
+    while i < ops.len() {
+        let j = i
+        while j < ops.len() && ops[j] == ops[i] { j += 1 }
+        s.push_u64(j - i)
+        s.push(match ops[i] { '=' => "=", 'X' => "X", 'I' => "I", _ => "D" })
+        i = j
+    }
+    s
+}

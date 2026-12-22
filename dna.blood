@@ -1,0 +1,133 @@
+/// Nucleotide operations: composition, reverse complement and translation.
+namespace gyrase.dna
+
+/// Complement of one IUPAC letter, keeping its case. Other bytes pass through.
+pub fn complement(b: u8) -> u8 {
+    let lower = b & 0x20
+    let c = match b & 0xdf {
+        'A' => 'T', 'C' => 'G', 'G' => 'C', 'T' => 'A', 'U' => 'A',
+        'R' => 'Y', 'Y' => 'R', 'K' => 'M', 'M' => 'K',
+        'B' => 'V', 'V' => 'B', 'D' => 'H', 'H' => 'D',
+        _ => return b,
+    }
+    c | lower
+}
+
+/// The complement of every byte value, so the hot loop is one lookup.
+pub fn complement_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256u64 { t[i] = complement(i.to_u8()) }
+    t
+}
+
+/// Appends the reverse complement of `seq`.
+pub fn reverse_complement(seq: [u8], mut out: std.bytes.Bytes) {
+    let t = complement_table()
+    let from = out.len()
+    let n = seq.len()
+    out.resize(from + n, 0)
+    let dst = out.slice_mut(from, from + n)
+    for i in 0..n { dst[i] = t[seq[n - 1 - i].to_u64()] }
+}
+
+/// How many bytes are G or C in either case, 16 at a time.
+pub fn count_gc(seq: [u8]) -> u64 {
+    count_two(seq, 'g', 'c')
+}
+
+fn count_two(seq: [u8], a: u8, b: u8) -> u64 {
+    let va = std.simd.u8x16.splat(a)
+    let vb = std.simd.u8x16.splat(b)
+    let fold = std.simd.u8x16.splat(0x20)
+    let one = std.simd.u8x16.splat(1)
+    let zero = std.simd.u8x16.splat(0)
+    let total = 0u64
+    let at = 0u64
+    let acc = std.simd.u32x4.splat(0)
+    let blocks = 0u64
+    while at + 16 <= seq.len() {
+        let v = std.simd.u8x16.load(seq, at) | fold
+        acc = std.simd.u8x16.udot(acc, std.simd.u8x16.select((v == va) | (v == vb), one, zero), one)
+        at += 16
+        blocks += 1
+        // Each lane gains at most 4 per block, so empty the lanes long before they can wrap.
+        if blocks == 0x1000000 {
+            total += std.simd.u32x4.reduce_add(acc).to_u64()
+            acc = std.simd.u32x4.splat(0)
+            blocks = 0
+        }
+    }
+    total += std.simd.u32x4.reduce_add(acc).to_u64()
+    while at < seq.len() {
+        let c = seq[at] | 0x20
+        if c == a || c == b { total += 1 }
+        at += 1
+    }
+    total
+}
+
+/// Standard genetic code (NCBI table 1) indexed by first*16 + second*4 + third, A C G T = 0 1 2 3.
+/// Table 11 (bacteria) assigns the same amino acids; only its start codons differ.
+pub const CODE: [u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF"
+
+/// The set of bases an IUPAC letter stands for, as bits A=1 C=2 G=4 T=8. Zero if it is not one.
+pub fn base_set(b: u8) -> u8 {
+    match b & 0xdf {
+        'A' => 1, 'C' => 2, 'G' => 4, 'T' => 8, 'U' => 8,
+        'R' => 5, 'Y' => 10, 'S' => 6, 'W' => 9, 'K' => 12, 'M' => 3,
+        'B' => 14, 'D' => 13, 'H' => 11, 'V' => 7, 'N' => 15,
+        _ => 0,
+    }
+}
+
+/// Translates one codon. An ambiguous codon still gives its amino acid when every reading
+/// agrees, `B`/`Z`/`J` for the D/N, E/Q and I/L pairs, and `X` otherwise.
+pub fn codon(a: u8, b: u8, c: u8) -> u8 {
+    let sa = base_set(a)
+    let sb = base_set(b)
+    let sc = base_set(c)
+    let seen: u32 = 0
+    let stop = false
+    for i in 0..64u64 {
+        if (sa >> (i / 16).to_u8()) & 1 == 1 && (sb >> (i / 4 % 4).to_u8()) & 1 == 1 && (sc >> (i % 4).to_u8()) & 1 == 1 {
+            let aa = CODE[i]
+            if aa == '*' { stop = true } else { seen = seen | (1u32 << (aa - 'A').to_u32()) }
+        }
+    }
+    if stop { return if seen == 0 { '*' } else { 'X' } }
+    if seen == 0 { return 'X' }
+    for i in 0..26u64 {
+        if seen == 1u32 << i.to_u32() { return 'A' + i.to_u8() }
+    }
+    if seen == bit('D') | bit('N') { return 'B' }
+    if seen == bit('E') | bit('Q') { return 'Z' }
+    if seen == bit('I') | bit('L') { return 'J' }
+    'X'
+}
+
+fn bit(aa: u8) -> u32 { 1u32 << (aa - 'A').to_u32() }
+
+/// Appends the translation of `seq` starting at `offset`. A trailing partial codon is dropped.
+pub fn translate(seq: [u8], offset: u64, mut out: std.bytes.Bytes) {
+    let i = offset
+    while i + 3 <= seq.len() {
+        let a = code2(seq[i])
+        let b = code2(seq[i + 1])
+        let c = code2(seq[i + 2])
+        if (a | b | c) < 4 {
+            out.push_byte(CODE[(a * 16 + b * 4 + c).to_u64()])
+        } else {
+            out.push_byte(codon(seq[i], seq[i + 1], seq[i + 2]))
+        }
+        i += 3
+    }
+}
+
+/// A C G T/U in either case as 0 1 2 3; anything else is 4.
+@inline
+pub fn code2(b: u8) -> u8 {
+    match b {
+        'A' | 'a' => 0, 'C' | 'c' => 1, 'G' | 'g' => 2, 'T' | 't' | 'U' | 'u' => 3,
+        _ => 4,
+    }
+}

@@ -1,0 +1,287 @@
+/// The `gyrase` command line. Every subcommand reads plain or gzipped files, or `-` for standard
+/// input, and writes plain text that other tools can read.
+namespace gyrase
+
+@derive(cli.Command)
+pub struct StatsArgs {
+    @cli.Command(positional: true, help: "FASTA or FASTQ files (.gz is fine, - for stdin)")
+    files: Vec<str>,
+}
+
+@derive(cli.Command)
+pub struct RevcompArgs {
+    @cli.Command(short: "w", help: "Letters per line, 0 for one line", default: "60")
+    width: u64,
+    @cli.Command(positional: true, help: "FASTA or FASTQ file")
+    file: str,
+}
+
+@derive(cli.Command)
+pub struct TranslateArgs {
+    @cli.Command(short: "f", help: "Reading frame: 1, 2, 3, or 6 for all six", default: "1")
+    frame: u64,
+    @cli.Command(short: "w", help: "Letters per line, 0 for one line", default: "60")
+    width: u64,
+    @cli.Command(positional: true, help: "Nucleotide FASTA or FASTQ file")
+    file: str,
+}
+
+@derive(cli.Command)
+pub struct KmersArgs {
+    @cli.Command(short: "k", help: "K-mer length, 1 to 31", default: "21")
+    size: u64,
+    @cli.Command(short: "n", help: "Print only the N most frequent, 0 for all", default: "0")
+    top: u64,
+    @cli.Command(positional: true, help: "FASTA or FASTQ file")
+    file: str,
+}
+
+@derive(cli.Command)
+pub struct AlignArgs {
+    @cli.Command(help: "Align end to end instead of the best local match")
+    global: bool,
+    @cli.Command(help: "Score as DNA (+2 match, -3 mismatch, gaps 5 + 2 per base)")
+    dna: bool,
+    @cli.Command(positional: true, help: "Query FASTA; its first sequence is used")
+    query: str,
+    @cli.Command(positional: true, help: "Target FASTA; the query is aligned to every sequence")
+    target: str,
+}
+
+@derive(cli.Command)
+pub struct ProteinArgs {
+    @cli.Command(positional: true, help: "Protein FASTA file")
+    file: str,
+}
+
+/// Fast biology on sequence files.
+@derive(cli.Command)
+@cli.Command(name: "gyrase", version: "0.1.0")
+pub enum Command {
+    @cli.Command(help: "Count, length, N50, GC and quality of each file")
+    Stats { args: StatsArgs },
+    @cli.Command(help: "Reverse complement every sequence")
+    Revcomp { args: RevcompArgs },
+    @cli.Command(help: "Translate DNA or RNA into protein")
+    Translate { args: TranslateArgs },
+    @cli.Command(help: "Count k-mers on both strands")
+    Kmers { args: KmersArgs },
+    @cli.Command(help: "Align a query to targets")
+    Align { args: AlignArgs },
+    @cli.Command(help: "Mass, pI, charge, hydropathy and absorbance of proteins")
+    Protein { args: ProteinArgs },
+}
+
+/// A bad argument that the parser cannot see by itself.
+pub struct Refused { why: str }
+
+/// The whole of `path`, unzipped if it starts with the gzip signature.
+pub fn load(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let raw = if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX - 1)?.into_vec() } else { std.sys.Fs.read(path)? }
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        return std.compress.gzip.decompress(raw, std.u64.MAX)?
+    }
+    raw
+}
+
+const FLUSH: u64 = 1048576
+
+/// Writes and empties `out` once it is a megabyte. False when the reader has gone away.
+fn flush_if_full(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() < FLUSH { return true }
+    let open = std.sys.Stdio.write_out_or_broken_pipe(out)?
+    out.clear()
+    open
+}
+
+fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.00" }
+    std.text.fmt_f64_fixed(part.to_f64() * 100.0 / whole.to_f64(), 2)
+}
+
+fn run(c: Command, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad, gyrase.align.TooBig, Refused } {
+    match c {
+        .Stats { args: a } => stats(a, mut out)?,
+        .Revcomp { args: a } => revcomp(a, mut out)?,
+        .Translate { args: a } => translate(a, mut out)?,
+        .Kmers { args: a } => kmers(a, mut out)?,
+        .Align { args: a } => align(a, mut out)?,
+        .Protein { args: a } => protein(a, mut out)?,
+    }
+}
+
+fn stats(a: StatsArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad, Refused } {
+    if a.files.is_empty() { fail Refused { why: "stats needs at least one file" } }
+    out.push_str("file\tformat\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len\tN50\tQ20(%)\tQ30(%)\tGC(%)\n")
+    for path in a.files {
+        let s = gyrase.stats.summarize(load(path)?)?
+        let kind = if s.fastq { "FASTQ" } else { "FASTA" }
+        let mean = if s.records == 0 { 0.0 } else { s.bases.to_f64() / s.records.to_f64() }
+        out.push_str("$path\t$kind\t${s.records}\t${s.bases}\t${s.shortest}\t")
+        out.push_str(std.text.fmt_f64_fixed(mean, 1))
+        out.push_str("\t${s.longest}\t${s.n50}\t")
+        out.push_str("${if s.fastq { percent(s.q20, s.bases) } else { "NA" }}\t${if s.fastq { percent(s.q30, s.bases) } else { "NA" }}\t${percent(s.gc, s.bases)}\n")
+    }
+}
+
+fn revcomp(a: RevcompArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad } {
+    let data = load(a.file)?
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let rc = std.bytes.Bytes.new()
+    while gyrase.fastx.next(data, mut cur, mut rec)? {
+        rc.clear()
+        gyrase.dna.reverse_complement(rec.seq, mut rc)
+        if cur.format == .Fasta {
+            gyrase.fastx.write_fasta(rec.name, rc, a.width, mut out)
+        } else {
+            out.push_byte('@')
+            out.push_bytes(rec.name)
+            out.push_byte('\n')
+            out.push_bytes(rc)
+            out.push_str("\n+\n")
+            let q = rec.qual.view_of()
+            let i = q.len()
+            while i > 0 { i -= 1; out.push_byte(q[i]) }
+            out.push_byte('\n')
+        }
+        if !flush_if_full(mut out)? { return }
+    }
+}
+
+fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad, Refused } {
+    if a.frame != 6 && (a.frame < 1 || a.frame > 3) { fail Refused { why: "--frame must be 1, 2, 3 or 6" } }
+    let data = load(a.file)?
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let rc = std.bytes.Bytes.new()
+    let aa = std.bytes.Bytes.new()
+    let name = std.bytes.Bytes.new()
+    while gyrase.fastx.next(data, mut cur, mut rec)? {
+        if a.frame != 6 {
+            aa.clear()
+            gyrase.dna.translate(rec.seq, a.frame - 1, mut aa)
+            gyrase.fastx.write_fasta(rec.name, aa, a.width, mut out)
+        } else {
+            rc.clear()
+            gyrase.dna.reverse_complement(rec.seq, mut rc)
+            for f in 0..6u64 {
+                aa.clear()
+                if f < 3 { gyrase.dna.translate(rec.seq, f, mut aa) } else { gyrase.dna.translate(rc, f - 3, mut aa) }
+                name.clear()
+                name.push_bytes(rec.id())
+                name.push_str(if f < 3 { "_frame=${f + 1}" } else { "_frame=-${f - 2}" })
+                name.push_bytes(rec.name.view_of()[rec.id().len()..])
+                gyrase.fastx.write_fasta(name, aa, a.width, mut out)
+            }
+        }
+        if !flush_if_full(mut out)? { return }
+    }
+}
+
+fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad, Refused } {
+    if a.size < 1 || a.size > 31 { fail Refused { why: "--size must be 1 to 31" } }
+    let data = load(a.file)?
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let table = gyrase.kmer.Table.new(a.size)
+    while gyrase.fastx.next(data, mut cur, mut rec)? { table.add(rec.seq) }
+    let entries = table.entries()
+    let n = if a.top == 0 { entries.len() } else { std.num.min(a.top, entries.len()) }
+    for i in 0..n {
+        gyrase.kmer.spell(entries[i].kmer, a.size, mut out)
+        out.push_byte('\t')
+        out.push_u64(entries[i].count)
+        out.push_byte('\n')
+        if !flush_if_full(mut out)? { return }
+    }
+}
+
+fn align(a: AlignArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad, gyrase.align.TooBig, Refused } {
+    let qdata = load(a.query)?
+    let qcur = gyrase.fastx.open(qdata)?
+    let q = gyrase.fastx.Record.new()
+    if !gyrase.fastx.next(qdata, mut qcur, mut q)? { fail Refused { why: "the query file has no sequences" } }
+    let tdata = load(a.target)?
+    let tcur = gyrase.fastx.open(tdata)?
+    let t = gyrase.fastx.Record.new()
+    out.push_str("query\ttarget\tscore\tidentity(%)\tq_start\tq_end\tt_start\tt_end\tcigar\n")
+    while gyrase.fastx.next(tdata, mut tcur, mut t)? {
+        let mode: gyrase.align.Mode = if a.global { .Global } else { .Local }
+        let o = if a.dna {
+            gyrase.align.Options { mode, scoring: .Dna { same: 2, differ: -3 }, open: 5, extend: 2 }
+        } else {
+            gyrase.align.Options { mode, scoring: .Blosum62, open: 11, extend: 1 }
+        }
+        let r = gyrase.align.align(q.seq, t.seq, o)?
+        out.push_bytes(q.id())
+        out.push_byte('\t')
+        out.push_bytes(t.id())
+        out.push_byte('\t')
+        out.push_i64(r.score.to_i64())
+        out.push_str("\t${percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
+        if !flush_if_full(mut out)? { return }
+    }
+}
+
+fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error, gyrase.fastx.Bad } {
+    let data = load(a.file)?
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    out.push_str("id\tlength\tmass\tpI\tcharge_pH7\tgravy\te280_reduced\te280_disulfide\n")
+    while gyrase.fastx.next(data, mut cur, mut rec)? {
+        out.push_bytes(rec.id())
+        if gyrase.protein.measure(rec.seq) is .Some(p) {
+            out.push_str("\t${p.length}\t")
+            out.push_str(std.text.fmt_f64_fixed(p.mass, 2))
+            out.push_byte('\t')
+            out.push_str(std.text.fmt_f64_fixed(p.pi, 3))
+            out.push_byte('\t')
+            out.push_str(std.text.fmt_f64_fixed(p.charge7, 3))
+            out.push_byte('\t')
+            out.push_str(std.text.fmt_f64_fixed(p.gravy, 4))
+            out.push_str("\t${p.e280}\t${p.e280_bridged}\n")
+        } else {
+            out.push_str("\t${rec.seq.len()}\tNA\tNA\tNA\tNA\tNA\tNA\n")
+        }
+        if !flush_if_full(mut out)? { return }
+    }
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gyrase: $text")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let c = cli.parse<Command>(std.os.args())?
+        run(c, mut out)?
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+        0
+    } catch {
+        gyrase.fastx.Bad { record, why } => complain("record $record: $why"),
+        gyrase.align.TooBig { cells } => complain("alignment needs $cells cells, over the limit of ${gyrase.align.MAX_CELLS}"),
+        Refused { why } => complain(why),
+        std.sys.IoError { kind, path } => complain("$path: ${std.text.show(kind)}"),
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge =>
+            complain("the gzip data is damaged or cut short"),
+        u => cli.report(u),
+    }
+}

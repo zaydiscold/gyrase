@@ -1,0 +1,173 @@
+"""Compare gyrase with Biopython and seqkit on seeded random data.
+
+usage: python crosscheck.py GYRASE SEQKIT
+"""
+import collections, gzip, os, random, subprocess, sys, tempfile
+from Bio.Align import PairwiseAligner, substitution_matrices
+from Bio.Seq import Seq
+from Bio.SeqUtils.ProtParam import ProteinAnalysis
+
+gyrase, seqkit = (os.path.abspath(p) for p in sys.argv[1:3])
+rng = random.Random(20261222)
+AA = "ACDEFGHIKLMNPQRSTVWY"
+bad = 0
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def expect(name, n, wrong):
+    global bad
+    bad += len(wrong)
+    print(f"{'ok  ' if not wrong else 'FAIL'} {name}: {n - len(wrong)}/{n}")
+    for w in wrong[:3]:
+        print("     ", w)
+
+
+def fasta(path, records, width=60):
+    with open(path, "w") as f:
+        for name, s in records:
+            f.write(f">{name}\n" + "".join(s[i:i + width] + "\n" for i in range(0, len(s), width)))
+
+
+def read_fasta(text):
+    out = {}
+    for block in text.split(">")[1:]:
+        head, _, body = block.partition("\n")
+        out[head] = body.replace("\n", "")
+    return out
+
+
+def pick(alphabet, n):
+    return "".join(rng.choices(alphabet, k=n))
+
+
+def mutate(s, alphabet):
+    out = []
+    for c in s:
+        r = rng.random()
+        if r < .04: continue
+        if r < .08: out.append(pick(alphabet, rng.randint(1, 6)))
+        out.append(rng.choice(alphabet) if r > .8 else c)
+    return "".join(out) or alphabet[0]
+
+
+def rescore(row, q, t, pair, gap_open, gap_ext):
+    """Score a reported alignment from its CIGAR alone."""
+    i, j, total, n = int(row[4]), int(row[6]), 0, ""
+    for ch in row[8]:
+        if ch.isdigit():
+            n += ch
+            continue
+        n = int(n)
+        if ch in "=X":
+            for _ in range(n):
+                assert (q[i] == t[j]) == (ch == "=")
+                total += pair(q[i], t[j]); i += 1; j += 1
+        else:
+            total -= gap_open + gap_ext * n
+            if ch == "I": i += n
+            else: j += n
+        n = ""
+    assert (i, j) == (int(row[5]), int(row[7]))
+    return total
+
+
+with tempfile.TemporaryDirectory() as d:
+    p = lambda n: os.path.join(d, n)
+
+    # stats against seqkit
+    fasta(p("a.fa"), [(f"s{i} d", pick("ACGTacgtN", rng.randint(1, 900))) for i in range(700)])
+    with open(p("b.fq"), "w") as f:
+        for i in range(3000):
+            n = rng.randint(20, 160)
+            f.write(f"@r{i}\n{pick('ACGTN', n)}\n+\n{''.join(chr(33 + rng.randint(0, 41)) for _ in range(n))}\n")
+    with open(p("b.fq"), "rb") as f, gzip.open(p("c.fq.gz"), "wb") as g:
+        g.write(f.read())
+    files = [p("a.fa"), p("b.fq"), p("c.fq.gz")]
+    with open(p("b.fq")) as f:
+        quals = "".join(f.read().splitlines()[3::4])
+    table = lambda t: [dict(zip(t.splitlines()[0].split("\t"), l.split("\t"))) for l in t.splitlines()[1:]]
+    ours, ref = table(run(gyrase, "stats", *files)), table(run(seqkit, "stats", "-a", "-T", *files))
+    cols = ["format", "num_seqs", "sum_len", "min_len", "avg_len", "max_len", "N50", "GC(%)"]
+    wrong = [(o["file"][-6:], c, o[c], r[c]) for o, r in zip(ours, ref) for c in cols
+             if (o[c] != r[c] if c in ("format",) else abs(float(o[c]) - float(r[c])) > 1e-9)]
+    expect("stats vs seqkit", len(files) * len(cols), wrong)
+    # seqkit prints Q20/Q30 as whole percents here, so count those directly.
+    wrong = [(o["file"][-6:], q, o[f"Q{q}(%)"]) for o in ours[1:] for q in (20, 30)
+             if abs(float(o[f"Q{q}(%)"]) - 100 * sum(ord(c) - 33 >= q for c in quals) / len(quals)) > .0051]
+    expect("Q20 and Q30 vs direct count", 4, wrong)
+
+    # reverse complement and translation against Biopython
+    recs = {f"s{i}": pick("ACGTRYSWKMBDHVNacgt", rng.randint(1, 400)) for i in range(400)}
+    fasta(p("n.fa"), recs.items())
+    got = read_fasta(run(gyrase, "revcomp", p("n.fa")))
+    expect("revcomp vs Biopython", len(recs), [k for k, s in recs.items() if got[k] != str(Seq(s).reverse_complement())])
+    got = read_fasta(run(gyrase, "translate", "-f", "6", p("n.fa")))
+    wrong = []
+    for k, s in recs.items():
+        for label, strand in (("", s), ("-", str(Seq(s).reverse_complement()))):
+            for f in range(3):
+                sub = strand[f:]
+                want = str(Seq(sub[:len(sub) // 3 * 3]).translate())
+                if got[f"{k}_frame={label}{f + 1}"] != want: wrong.append((k, label, f, got[f"{k}_frame={label}{f + 1}"][:30], want[:30]))
+    expect("six-frame translation vs Biopython", 6 * len(recs), wrong)
+
+    # k-mers against a direct count, on mostly clean DNA with repeats and a few Ns
+    unit = pick("ACGT", 300)
+    recs = {f"k{i}": pick("ACGT", 200) + unit[rng.randint(0, 99):] + pick("ACGTacgtNR", 40) for i in range(300)}
+    fasta(p("n.fa"), recs.items())
+    for k in (1, 4, 11, 31):
+        want = collections.Counter()
+        for s in recs.values():
+            s = s.upper()
+            for i in range(len(s) - k + 1):
+                w = s[i:i + k]
+                if set(w) <= set("ACGT"): want[min(w, str(Seq(w).reverse_complement()))] += 1
+        rows = [l.split("\t") for l in run(gyrase, "kmers", "-k", str(k), p("n.fa")).splitlines()]
+        ok = {a: int(b) for a, b in rows} == dict(want) and rows == sorted(rows, key=lambda r: (-int(r[1]), r[0]))
+        expect(f"{k}-mers vs direct count ({len(want)} distinct)", 1, [] if ok else [k])
+
+    # alignment against Biopython, and each CIGAR re-scored on its own
+    blosum = substitution_matrices.load("BLOSUM62")
+    for kind, alphabet, go, ge in (("protein", AA, 11, 1), ("dna", "ACGT", 5, 2)):
+        al = PairwiseAligner()
+        if kind == "protein":
+            al.substitution_matrix = blosum
+            pair = lambda a, b: int(blosum[a][b])
+        else:
+            al.match_score, al.mismatch_score = 2, -3
+            pair = lambda a, b: 2 if a == b else -3
+        al.open_gap_score, al.extend_gap_score = -(go + ge), -ge
+        for mode in ("local", "global"):
+            al.mode, wrong, n = mode, [], 0
+            for case in range(5):
+                q = pick(alphabet, rng.randint(1, 250))
+                ts = {f"t{i}": mutate(q, alphabet) if i % 3 else pick(alphabet, rng.randint(1, 250)) for i in range(60)}
+                fasta(p("q.fa"), [("q", q)]); fasta(p("t.fa"), ts.items())
+                flags = (["--global"] if mode == "global" else []) + (["--dna"] if kind == "dna" else [])
+                for line in run(gyrase, "align", *flags, p("q.fa"), p("t.fa")).splitlines()[1:]:
+                    row = line.split("\t"); n += 1
+                    want = round(al.score(q, ts[row[1]]))
+                    mine = rescore(row, q, ts[row[1]], pair, go, ge)
+                    if not int(row[2]) == want == mine: wrong.append((q, ts[row[1]], row[2], want, mine))
+            expect(f"{mode} {kind} alignment vs Biopython", n, wrong)
+
+    # protein properties against Biopython
+    prots = {f"p{i}": pick(AA, rng.randint(2, 600)) for i in range(500)}
+    fasta(p("p.fa"), prots.items())
+    wrong = []
+    for r in table(run(gyrase, "protein", p("p.fa"))):
+        a = ProteinAnalysis(prots[r["id"]])
+        e = a.molar_extinction_coefficient()
+        # Biopython never reports a pI below 4.05, so test the definition: no net charge at the pI.
+        ph = float(r["pI"])
+        if not a.charge_at_pH(ph - .001) > 0 > a.charge_at_pH(ph + .001): wrong.append((r["id"], "pI", ph))
+        for col, want, tol in (("mass", a.molecular_weight(), .0051),
+                               ("charge_pH7", a.charge_at_pH(7.0), .00051), ("gravy", a.gravy(), .000051),
+                               ("e280_reduced", e[0], 0), ("e280_disulfide", e[1], 0)):
+            if abs(float(r[col]) - want) > tol: wrong.append((r["id"], len(prots[r["id"]]), col, r[col], want))
+    expect("protein properties vs Biopython", 6 * len(prots), wrong)
+
+sys.exit(1 if bad else 0)

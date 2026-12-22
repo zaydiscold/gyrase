@@ -1,0 +1,80 @@
+/// Whole-file summary numbers.
+namespace gyrase.stats
+
+pub struct Summary {
+    records: u64 = 0,
+    bases: u64 = 0,
+    shortest: u64 = 0,
+    longest: u64 = 0,
+    n50: u64 = 0,
+    gc: u64 = 0,
+    q20: u64 = 0,
+    q30: u64 = 0,
+    fastq: bool = false,
+}
+
+/// Bytes at or above `floor`, 16 at a time.
+pub fn count_at_least(xs: [u8], floor: u8) -> u64 {
+    let lo = std.simd.u8x16.splat(floor)
+    let one = std.simd.u8x16.splat(1)
+    let zero = std.simd.u8x16.splat(0)
+    let acc = std.simd.u32x4.splat(0)
+    let total = 0u64
+    let blocks = 0u64
+    let at = 0u64
+    while at + 16 <= xs.len() {
+        let v = std.simd.u8x16.load(xs, at)
+        acc = std.simd.u8x16.udot(acc, std.simd.u8x16.select(v >= lo, one, zero), one)
+        at += 16
+        blocks += 1
+        if blocks == 0x1000000 {
+            total += std.simd.u32x4.reduce_add(acc).to_u64()
+            acc = std.simd.u32x4.splat(0)
+            blocks = 0
+        }
+    }
+    total += std.simd.u32x4.reduce_add(acc).to_u64()
+    while at < xs.len() {
+        if xs[at] >= floor { total += 1 }
+        at += 1
+    }
+    total
+}
+
+pub fn summarize(data: [u8]) -> Summary fails { gyrase.fastx.Bad } {
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let s = Summary { fastq: cur.format == .Fastq }
+    let lengths: Vec<u64> = []
+    while gyrase.fastx.next(data, mut cur, mut rec)? {
+        let n = rec.seq.len()
+        lengths.push(n)
+        s.bases += n
+        s.gc += gyrase.dna.count_gc(rec.seq)
+        if s.fastq {
+            s.q20 += count_at_least(rec.qual, 33 + 20)
+            s.q30 += count_at_least(rec.qual, 33 + 30)
+        }
+    }
+    s.records = lengths.len()
+    if s.records > 0 {
+        lengths.sort()
+        s.shortest = lengths[0]
+        s.longest = lengths[s.records - 1]
+        s.n50 = n50(lengths, s.bases)
+    }
+    s
+}
+
+/// The length L such that sequences of length L or more hold at least half of all bases.
+/// `sorted` runs from shortest to longest.
+pub fn n50(sorted: [u64], bases: u64) -> u64 {
+    let sum = 0u64
+    let i = sorted.len()
+    while i > 0 {
+        i -= 1
+        sum += sorted[i]
+        if sum * 2 >= bases { return sorted[i] }
+    }
+    0
+}

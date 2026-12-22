@@ -1,0 +1,94 @@
+/// Canonical k-mer counting for k up to 31. Two bits per base, one open-addressed table.
+namespace gyrase.kmer
+
+/// `keys` holds k-mer + 1, so 0 marks an empty slot.
+pub struct Table { k: u64, keys: Vec<u64>, counts: Vec<u64>, used: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Entry { kmer: u64, count: u64 }
+
+pub fn Table.new(k: u64) -> Table requires k >= 1 && k <= 31 {
+    Table { k, keys: zeros(1024), counts: zeros(1024), used: 0 }
+}
+
+fn zeros(n: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+@inline @overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@inline
+fn Table.bump(mut t: Table, kmer: u64, by: u64) {
+    let mask = t.keys.len() - 1
+    let key = kmer + 1
+    let i = mix(kmer) & mask
+    while t.keys[i] != 0 && t.keys[i] != key { i = (i + 1) & mask }
+    if t.keys[i] == 0 {
+        t.keys[i] = key
+        t.used += 1
+    }
+    t.counts[i] += by
+}
+
+fn Table.grow(mut t: Table) {
+    let size = t.keys.len() * 2
+    let keys = std.mem.replace(mut t.keys, zeros(size))
+    let counts = std.mem.replace(mut t.counts, zeros(size))
+    t.used = 0
+    for i in 0..keys.len() {
+        if keys[i] != 0 { t.bump(keys[i] - 1, counts[i]) }
+    }
+}
+
+/// Counts every k-mer of `seq`, folding each with its reverse complement. A window that
+/// touches anything but A C G T/U is skipped.
+pub fn Table.add(mut t: Table, seq: [u8]) {
+    let k = t.k
+    let mask = (1u64 << (2 * k)) - 1
+    let top = 2 * (k - 1)
+    let fwd = 0u64
+    let rev = 0u64
+    let run = 0u64
+    for i in 0..seq.len() {
+        let c = gyrase.dna.code2(seq[i]).to_u64()
+        if c < 4 {
+            fwd = ((fwd << 2) | c) & mask
+            rev = (rev >> 2) | ((3 - c) << top)
+            run += 1
+            if run >= k {
+                t.bump(if fwd < rev { fwd } else { rev }, 1)
+                if t.used * 5 > t.keys.len() * 3 { t.grow() }
+            }
+        } else {
+            run = 0
+        }
+    }
+}
+
+/// Every k-mer, most frequent first; ties in alphabetical order.
+pub fn Table.entries(t: Table) -> Vec<Entry> {
+    let out = Vec.with_capacity<Entry>(t.used)
+    for i in 0..t.keys.len() {
+        if t.keys[i] != 0 { out.push(Entry { kmer: t.keys[i] - 1, count: t.counts[i] }) }
+    }
+    out.sort_by { a, b => if a.count == b.count { a.kmer.cmp(b.kmer) } else { b.count.cmp(a.count) } }
+    out
+}
+
+/// Appends the letters of a packed k-mer.
+pub fn spell(kmer: u64, k: u64, mut out: std.bytes.Bytes) {
+    let letters: [u8; 4] = b"ACGT"
+    let i = k
+    while i > 0 {
+        i -= 1
+        out.push_byte(letters[(kmer >> (2 * i)) & 3])
+    }
+}

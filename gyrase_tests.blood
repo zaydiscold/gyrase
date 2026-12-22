@@ -1,0 +1,152 @@
+namespace gyrase.tests
+
+fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+fn rc(seq: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    gyrase.dna.reverse_complement(seq, mut out)
+    text(out)
+}
+
+fn aa(seq: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    gyrase.dna.translate(seq, 0, mut out)
+    text(out)
+}
+
+/// Reads all of `data` back as `name:seq:qual|` per record.
+fn dump(data: [u8]) -> str fails { gyrase.fastx.Bad } {
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let out = std.bytes.Bytes.new()
+    while gyrase.fastx.next(data, mut cur, mut rec)? {
+        out.push_bytes(rec.name)
+        out.push_byte(':')
+        out.push_bytes(rec.seq)
+        out.push_byte(':')
+        out.push_bytes(rec.qual)
+        out.push_byte('|')
+    }
+    text(out)
+}
+
+fn random_dna(mut random: std.Tape, most: u64) -> Vec<u8> {
+    let letters: [u8; 4] = b"ACGT"
+    let v: Vec<u8> = []
+    for _ in 0..random.pick(most) { v.push(letters[random.pick(4)]) }
+    v
+}
+
+test "fasta: wrapped lines, CRLF, blank lines and a missing final newline" {
+    assert dump(b">a one\nACG\nT\n\n>b\r\nGG\r\nCC\r\n>c\n>d\nA")? == "a one:ACGT:|b:GGCC:|c::|d:A:|"
+    assert dump(b"")? == ""
+    assert dump(b"\n\n")? == ""
+}
+
+test "fastq: qualities may start with @ or +" {
+    assert dump(b"@r1 x\nACGT\n+\n@+II\n@r2\nA\n+r2\n+\n")? == "r1 x:ACGT:@+II|r2:A:+|"
+    assert dump(b"@r\n\n+\n\n")? == "r::|"
+}
+
+test "malformed files are refused with the record number" {
+    let short = try dump(b"@r1\nAC\n+\nII\n@r2\nACGT\n+\nII\n")
+    assert short is .Err(e) && e.record == 2 && e.why.contains("lengths differ")
+    assert (try dump(b"@r1\nACGT\n")) is .Err
+    assert (try dump(b"ACGT\n")) is .Err
+}
+
+test "reverse complement keeps case and IUPAC codes" {
+    assert rc(b"AACGTN") == "NACGTT"
+    assert rc(b"acgtRYKMBDHVSW") == "WSBDHVKMRYacgt"
+}
+
+test "reverse complement twice is the original" (seed: u64, mut random: std.Tape) {
+    let s = random_dna(mut random, 60)
+    let once = rc(s)
+    assert rc(once) == text(s)
+}
+
+test "translation" {
+    assert aa(b"ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG") == "MAIVMGR*KGAR*"
+    assert aa(b"auggcn") == "MA"
+    assert aa(b"GGNRAYTARNNNA") == "GB*X"
+}
+
+test "vector counts match a plain loop" (seed: u64, mut random: std.Tape) {
+    let v: Vec<u8> = []
+    for _ in 0..random.pick(80) { v.push(random.pick(128).to_u8()) }
+    let gc = 0u64
+    let high = 0u64
+    for b in v {
+        if b == 'G' || b == 'g' || b == 'C' || b == 'c' { gc += 1 }
+        if b >= 63 { high += 1 }
+    }
+    assert gyrase.dna.count_gc(v) == gc
+    assert gyrase.stats.count_at_least(v, 63) == high
+}
+
+test "n50" {
+    assert gyrase.stats.n50([2, 2, 2, 3, 3, 4, 8, 8], 32) == 8
+    assert gyrase.stats.n50([1, 1, 1], 3) == 1
+}
+
+test "k-mers fold strands together and skip N" {
+    let t = gyrase.kmer.Table.new(3)
+    t.add(b"AAANTTT")
+    let e = t.entries()
+    assert e.len() == 1 && e[0].count == 2
+    let out = std.bytes.Bytes.new()
+    gyrase.kmer.spell(e[0].kmer, 3, mut out)
+    assert text(out) == "AAA"
+}
+
+test "k-mer totals survive table growth and do not depend on the strand" {
+    let v: Vec<u8> = []
+    let x = 7u64
+    for _ in 0..5000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        v.push(b"ACGT"[(x >> 16) % 4])
+    }
+    let a = gyrase.kmer.Table.new(31)
+    a.add(v)
+    let b = gyrase.kmer.Table.new(31)
+    b.add(rc(v))
+    let ea = a.entries()
+    let sum = 0u64
+    for e in ea { sum += e.count }
+    assert sum == 4970
+    assert ea == b.entries()
+}
+
+const DNA: gyrase.align.Scoring = gyrase.align.Scoring.Dna { same: 2, differ: -3 }
+
+test "alignment finds a gap" {
+    let g = gyrase.align.align(b"ACGTACGT", b"ACGTTTACGT", gyrase.align.Options { mode: .Global, scoring: DNA, open: 5, extend: 2 })?
+    assert g.score == 16 - 9
+    assert g.cigar.contains("2D") && g.same == 8 && g.columns == 10
+    let l = gyrase.align.align(b"TTTTACGTACGT", b"GGACGTACGTGG", gyrase.align.Options { mode: .Local, scoring: DNA, open: 5, extend: 2 })?
+    assert l.score == 16 && l.cigar == "8=" && l.query_from == 4 && l.target_from == 2
+}
+
+test "nothing in common gives an empty local alignment" {
+    let l = gyrase.align.align(b"AAAA", b"CCCC", gyrase.align.Options { mode: .Local, scoring: DNA, open: 5, extend: 2 })?
+    assert l.score == 0 && l.cigar == "" && l.columns == 0
+}
+
+test "protein properties, and refusal of unknown residues" {
+    let .Some(p) = gyrase.protein.measure(b"PETER*") else { assert false; return }
+    assert p.length == 5
+    assert std.text.fmt_f64_fixed(p.pi, 2) == "4.53"
+    assert gyrase.protein.measure(b"PEXTER") is .None
+    assert gyrase.protein.measure(b"") is .None
+}
+
+test "gzipped input is unzipped, including joined members" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let z = std.compress.gzip.compress(b">a\nAC\n")
+        let z2 = std.compress.gzip.compress(b"GT\n")
+        for b in z2 { z.push(b) }
+        std.sys.Fs.write("/x.gz", z)?
+        assert dump(gyrase.load("/x.gz")?)? == "a:ACGT:|"
+    }
+}

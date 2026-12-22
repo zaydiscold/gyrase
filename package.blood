@@ -1,0 +1,5 @@
+Package {
+    name: "gyrase"
+    version: "0.1.0"
+    entry: "gyrase.main"
+}
