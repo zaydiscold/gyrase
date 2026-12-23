@@ -22,7 +22,7 @@ Someone else had already reported it: [biopython#5312](https://github.com/biopyt
 
 `blood check` says `generator ...: encode: malformed at 594`. Named fields work: `One { args: A }`.
 Cause: the derive always writes a struct literal, so a tuple variant gets a field called `0`, which cannot
-be encoded. Reported with a fix and tests as [blood#428](https://github.com/anomalyco/blood/issues/428).
+be encoded. Reported with a fix and tests as [blood#428](https://github.com/anomalyco/blood/issues/428); a maintainer has picked it up.
 Blood takes issues, not outside pull requests.
 
 ## Blood 0.0.19: its GPU package only simulates
@@ -36,6 +36,15 @@ Objective-C messages itself (`@objc`), and the same shader through Metal gave `2
 An `extern service` marked `@target(os: "macos")` keeps a Linux build from linking Mac code. But guarding the caller is not
 enough: with `if std.os.target() is .MacOs { g() }`, `blood build --target x86_64-unknown-linux-gnu` still says `foreign
 symbol ... is reachable` when the native call is inside `g`. The check has to stand in the function that makes the call.
+
+## Blood 0.0.19: a C result of `Option<Handle>` needs a private field, and the error does not say so
+
+    @derive(Copy) @repr(transparent) pub struct Handle { raw: u64 }         // has to be `priv raw: u64`
+    extern service C { fn get() -> Option<Handle> = "getpid" }
+
+Calling `get` fails with only `[lower] unsupported effects`, although plain `-> Handle` is fine. The compiler has a clear message
+for this and shows it for exported functions, not for imported ones. Reported as
+[blood#634](https://github.com/anomalyco/blood/issues/634).
 
 ## Exact protein search
 
