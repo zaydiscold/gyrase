@@ -454,13 +454,13 @@ pub fn Opening.new(wanted: bool) -> Opening {
 pub fn Opening.run(o: Opening) needs { Metal } {
     if !o.wanted { return }
     if std.os.target() is .MacOs {
-        try {
-            let g = open(0)?
+        let opened: Option<Gpu> = try { .Some(open(0)?) } catch { Unusable { .. } => .None }
+        if opened is .Some(g) {
             o.handles[0].store(g.device.raw, .Release)
             o.handles[1].store(g.queue.raw, .Release)
             o.handles[2].store(g.library.raw, .Release)
             o.handles[3].store(g.pipelines[0].state.raw, .Release)
-        } catch { Unusable { .. } => () }
+        }
     }
     o.done.count_down()
 }
@@ -521,7 +521,7 @@ fn Crew.share(mut t: Crew, l: gyrase.search.Library, rows: [u8], r: gyrase.searc
     let helpers = if t.links == 0 { t.threads } else { 0 }
     // Metal's objects stay on this thread, so the processor's part is the one that moves to another.
     scope {
-        let rest = fork { l.share(rows, r, between, false, false, helpers) }
+        let rest = fork { l.share(rows, r, between, .Back, false, helpers) }
         try {
             if t.gpu is .None && opening.wanted { t.gpu = opening.take(between) }
             let (first, end) = between.left()
@@ -543,29 +543,26 @@ fn Crew.share(mut t: Crew, l: gyrase.search.Library, rows: [u8], r: gyrase.searc
         return hits
     }
     if over.is_empty() { return hits }
+    if r.rough {
+        for x in over { hits.push(gyrase.search.Hit { entry: x.entry, score: gyrase.search.UNKNOWN }) }
+        return hits
+    }
     cuts.push(over.len())
-    let again = gyrase.search.Round { list: over, jobs: [] }
+    let again = gyrase.search.Round { list: over, jobs: [], rough: false }
     for k in 0..r.jobs.len() { again.jobs.push(gyrase.search.Job { from: r.jobs[k].from, to: r.jobs[k].to, first: cuts[k], last: cuts[k + 1] }) }
     hits.append_copy(l.scan(rows, again, true, t.threads))
     hits
 }
 
 /// The `top` best entries for `query` (0 for all) that score at least `least`, best first, equal scores in file
-/// order.
-pub fn Team.search(mut t: Team, query: [u8], top: u64, least: i32) -> Vec<gyrase.search.Hit>
-    needs { Metal, std.tasks.Tasks }
-    fails { Unusable } {
-    t.search_while(query, top, least, Opening.new(false))?
-}
-
-/// [[Team.search]] with a graphics processor that another thread may be opening.
-pub fn Team.search_while(mut t: Team, query: [u8], top: u64, least: i32, opening: Opening) -> Vec<gyrase.search.Hit>
+/// order. Another thread may be opening the graphics processor meanwhile.
+pub fn Team.search(mut t: Team, query: [u8], top: u64, least: i32, opening: Opening) -> Vec<gyrase.search.Hit>
     needs { Metal, std.tasks.Tasks }
     fails { Unusable } {
     let h = t.library.hunt(query, top, least, t.crew.threads)
-    if h.trial(t.library, t.crew.threads) is .Some(trial) {
+    while h.trial(t.library, t.crew.threads) is .Some(trial) {
         let part = t.crew.scan(t.library, h.rows, trial.round, opening)?
-        h.sift(move trial, part)
+        h.sift(t.library, move trial, part, t.crew.threads)
     }
     let hits = t.crew.scan(t.library, h.rows, gyrase.search.in_full(h.left, h.rows.len()), opening)?
     h.finish(hits)

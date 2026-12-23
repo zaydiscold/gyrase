@@ -12,7 +12,10 @@ namespace gyrase.search
 /// 4. Some rows of the query are scored against the long entries, and all rows against the first letters of
 ///    the short ones ([[Trial]]). A full alignment scores at most what that part gave plus what the rest can
 ///    earn at best. Entries for which that is below the floor go too.
-/// 5. What remains is scored in full.
+/// 5. All rows are scored against what is left, but roughly: never too low, and in half the time
+///    ([[rough_sweep]]). Unrelated entries stay well below most floors even so.
+///    The best of them by that measure are scored exactly, which raises the floor again ([[Hunt.raise]]).
+/// 6. What remains is scored exactly.
 ///
 /// Every dropped entry has at least `top` others above it, so the list is the same as if all had been scored.
 /// Itoh and others (2005) skip targets by upper bounds too.
@@ -23,11 +26,13 @@ pub struct Hunt {
     priv floor: i32,
     priv reach: i32,          // what all rows of the query can earn at best
     priv found: Vec<Hit>,
+    priv parts: bool,         // whether a trial on parts has been made
+    priv whole: bool,         // whether a rough score of everything has
 }
 
 /// Starts a hunt for the `top` best entries (0 for all) that score at least `least`.
 pub fn Library.hunt(l: Library, query: [u8], top: u64, least: i32, threads: u64) -> Hunt needs { std.tasks.Tasks } {
-    let h = Hunt { rows: gyrase.align.classes(query, l.classes), left: [], top, floor: least, reach: earn(gyrase.align.classes(query, l.classes)), found: [] }
+    let h = Hunt { rows: gyrase.align.classes(query, l.classes), left: [], top, floor: least, reach: earn(gyrase.align.classes(query, l.classes)), found: [], parts: false, whole: false }
     if top == 0 || top >= l.len() / 3 || l.len() <= 200 || h.rows.is_empty() {
         for c in l.order { if c.most >= least { h.left.push(c) } }
         return h
@@ -77,21 +82,36 @@ fn Hunt.window(h: Hunt, l: Library) -> (u64, u64) {
     if (rows + 8 + m / 50) * 20 < m * 17 { (start, start + rows) } else { (0, m) }
 }
 
-/// A round that scores part of each pair. `rest` is what the other part can earn at best, by entry.
-pub struct Trial { round: Round, priv rest: Vec<i32>, priv left: Vec<Candidate> }
+/// A round after which entries can be dropped. `rest` is what the letters and rows that it leaves out can earn at
+/// best, by entry.
+pub struct Trial { round: Round, priv rest: Vec<i32> }
 
-/// Stands in [[Trial]] for a pair that is scored in full.
-const NOTHING_LEFT: i32 = -1
+/// Fewer entries than this are scored exactly at once.
+const FEW: u64 = 256
 
+/// The next trial, or none when no other would pay.
+pub fn Hunt.trial(mut h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tasks.Tasks } {
+    if h.floor <= 0 || h.left.len() < FEW || h.rows.is_empty() { return .None }
+    if !h.parts {
+        h.parts = true
+        if h.part(l, threads) is .Some(t) { return .Some(t) }
+    }
+    // Without a list to fill, the floor stays where it is, and one that chance often reaches keeps most entries.
+    if h.whole || h.top == 0 && h.floor.to_f64() < chance(h.rows.len(), l.letters / l.len()) + FIRST.to_f64() { return .None }
+    h.whole = true
+    let all = in_full(h.left, h.rows.len())
+    .Some(Trial { round: Round { rough: true, ..all }, rest: Vec.filled(l.len(), 0i32) })
+}
+
+@derive(Copy)
 struct Cut { letters: u64, rest: i32 }   // letters == 0: not cut
 
 /// The part of each pair to score first, or none when no part would do.
 ///
 /// A target that is hardly long enough to reach the floor must line up nearly all of its letters, so its first
 /// few already tell. A long one can afford to lose many letters, but the query's rows are the same for all.
-pub fn Hunt.trial(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tasks.Tasks } {
+fn Hunt.part(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tasks.Tasks } {
     let m = h.rows.len()
-    if h.floor <= 0 || h.left.is_empty() || m == 0 { return .None }
     let (from, to) = h.window(l)
     let chunks = (h.left.len() + GROUP - 1) / GROUP
     let cuts = std.tasks.par_map_dynamic(numbers(chunks), 1) { g =>
@@ -100,7 +120,7 @@ pub fn Hunt.trial(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { st
         mine
     }
     let short: Vec<Candidate> = []
-    let rest = Vec.filled(l.len(), NOTHING_LEFT)
+    let rest = Vec.filled(l.len(), 0i32)
     let list = Vec.with_capacity<Target>(h.left.len())
     let others = h.reach - earn(h.rows[from..to])
     for i in 0..h.left.len() {
@@ -110,10 +130,15 @@ pub fn Hunt.trial(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { st
         else { list.push(Target { entry: c.entry, letters: c.letters }); if to - from < m { rest[c.entry] = others } }
     }
     let long = list.len()
-    if short.is_empty() && to - from == m { return .None }
+    let cells = 0u64
+    let all = 0u64
+    for t in list { cells += t.letters * (to - from) }
+    for c in short { cells += c.letters * m }
+    for c in h.left { all += c.letters * m }
+    if cells * 20 > all * 17 { return .None }
     for c in longest_first(short) { list.push(Target { entry: c.entry, letters: c.letters }) }
     let jobs: Vec<Job> = [Job { from, to, first: 0, last: long }, Job { from: 0, to: m, first: long, last: list.len() }]
-    .Some(Trial { round: Round { list, jobs }, rest, left: h.left.clone() })
+    .Some(Trial { round: Round { list, jobs, rough: true }, rest })
 }
 
 /// The first letters of a target that decide more cheaply than `window` rows of the query would.
@@ -134,15 +159,33 @@ fn Library.cut(l: Library, c: Candidate, floor: i32, rows: u64, window: u64) -> 
 }
 
 /// Drops the entries that cannot reach the floor any more, given the scores of the trial.
-pub fn Hunt.sift(mut h: Hunt, move t: Trial, hits: [Hit]) {
-    let keep = Vec.filled(t.rest.len(), false)
-    for hit in hits {
-        let rest = t.rest[hit.entry]
-        if rest == NOTHING_LEFT { if hit.score >= h.floor { h.found.push(hit) } }
-        else if hit.score + rest >= h.floor { keep[hit.entry] = true }
-    }
+pub fn Hunt.sift(mut h: Hunt, l: Library, move t: Trial, hits: [Hit], threads: u64) needs { std.tasks.Tasks } {
+    let most = Vec.filled(t.rest.len(), -1i32)
+    for hit in hits { most[hit.entry] = hit.score + t.rest[hit.entry] }
     let left: Vec<Candidate> = []
-    for c in h.left { if keep[c.entry] { left.push(c) } }
+    for c in h.left {
+        let m = std.num.min(c.most, most[c.entry])
+        if m >= h.floor { left.push(Candidate { most: m, ..c }) }
+    }
+    h.left = left
+    if h.whole { h.raise(l, threads) }
+}
+
+/// Raises the floor. Rough scores rank the entries far better than shared words do, so the best by that measure
+/// are scored exactly, and the floor becomes the worst of the best `top` found so far.
+fn Hunt.raise(mut h: Hunt, l: Library, threads: u64) needs { std.tasks.Tasks } {
+    if h.top == 0 || h.left.len() <= h.top { return }
+    let ranked = Vec.with_capacity<Hit>(h.left.len())
+    for c in h.left { ranked.push(Hit { entry: c.entry, score: c.most }) }
+    let chosen = Vec.filled(l.len(), false)
+    for hit in best_of(ranked, h.top) { chosen[hit.entry] = true }
+    let first: Vec<Candidate> = []
+    for c in h.left { if chosen[c.entry] { first.push(c) } }
+    h.found.append_copy(l.scan(h.rows, in_full(first, h.rows.len()), true, threads))
+    h.found = best_first(std.mem.replace(mut h.found, []), h.top)
+    h.floor = std.num.max(h.floor, h.found[h.top - 1].score)
+    let left: Vec<Candidate> = []
+    for c in h.left { if !chosen[c.entry] && c.most >= h.floor { left.push(c) } }
     h.left = left
 }
 

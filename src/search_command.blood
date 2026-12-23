@@ -83,7 +83,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
             clock = std.time.Timer.start()
             let before = team.cells()
             let least = if a.evalue > 0.0 { gyrase.statistics.least_score(a.evalue, q.seq.len(), team.library.longest(), team.library.letters) } else { 0 }
-            let hits = team.search_while(q.seq, a.top, least, opening)?
+            let hits = team.search(q.seq, a.top, least, opening)?
             if a.verbose {
                 let all = q.seq.len() * team.library.letters
                 std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")

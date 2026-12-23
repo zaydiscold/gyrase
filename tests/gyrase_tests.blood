@@ -452,7 +452,8 @@ test "a damaged prepared library is refused, wherever the damage is" {
             let bad = good.clone()
             bad[at] = v
             std.sys.Fs.write("/bad.gyr", bad)?
-            try { let l = gyrase.search.load("/bad.gyr", 2)?; l.arrange() } catch { gyrase.stream.Broken { .. } => (), _ => ? }
+            let read = try { let l = gyrase.search.load("/bad.gyr", 2)?; l.arrange(); l.len() } catch { gyrase.stream.Broken { .. } => 0, _ => ? }
+            assert read <= 2
         } }
     }
 }
@@ -511,20 +512,20 @@ test "a list shared from both ends gives every target to exactly one side" {
     for (first, last) in [(0u64, 90u64), (90, 90), (90, 100)] { jobs.push(gyrase.search.Job { from: 0, to: 1, first, last }) }
     let b = gyrase.search.Between.new(3, 100)
     // Nobody gets targets of two jobs at once.
-    let front = b.take(10, true, jobs)
-    let back = b.take(16, false, jobs)
+    let front = b.take(10, .Front, jobs)
+    let back = b.take(16, .Back, jobs)
     assert front.0 == 3 && front.1 == 13 && front.2.first == 0 && back.0 == 90 && back.1 == 100 && back.2.first == 90
-    let next = b.take(6, false, jobs)
+    let next = b.take(6, .Back, jobs)
     assert next.0 == 84 && next.1 == 90 && next.2.last == 90 && next.2.first == 0
     assert b.take_until(80) && !b.take_until(85)
     assert b.left() == (80u64, 84u64)
-    let rest = b.take(16, true, jobs)
+    let rest = b.take(16, .Front, jobs)
     assert rest.0 == 80 && rest.1 == 84
-    let none = b.take(16, false, jobs)
+    let none = b.take(16, .Back, jobs)
     assert none.0 == none.1
     let c = gyrase.search.Between.new(85, 100)
-    let first = c.take(16, true, jobs)
-    let second = c.take(16, true, jobs)
+    let first = c.take(16, .Front, jobs)
+    let second = c.take(16, .Front, jobs)
     assert first.1 == 90 && second.0 == 90 && second.1 == 100 && second.2.first == 90
 }
 
@@ -565,7 +566,7 @@ fn hunt_mismatches(mode: gyrase.gpu.Use, size: u64) -> u64
         for top in [0u64, 1, 2, 10, 60, 5000] { for least in [0i32, 45, 300] {
             let want: Vec<gyrase.search.Hit> = []
             for hit in all { if hit.score >= least && (top == 0 || want.len() < top) { want.push(hit) } }
-            let got: Vec<gyrase.search.Hit> = team.search(q, top, least)?
+            let got: Vec<gyrase.search.Hit> = team.search(q, top, least, gyrase.gpu.Opening.new(false))?
             if got.len() != want.len() { wrong += 1; continue }
             for k in 0..got.len() { if got[k].entry != want[k].entry || got[k].score != want[k].score { wrong += 1; break } }
         } }
@@ -617,6 +618,34 @@ test "an alignment keeps at least the words its score calls for" (seed: u64, mut
     assert counted[0].to_u64() >= kept
 }
 
+/// Entries whose rough score is too low, or claims to know a score that a byte cannot hold.
+fn rough_mismatches() -> u64 needs { std.tasks.Tasks } fails { gyrase.search.TooLong } {
+    let seed = 5u64
+    let wrong = 0u64
+    for m in [1u64, 2, 7, 40, 150, 420] { for kinds in [2u64, 5, 24] {
+        let q = letters_from(mut seed, m, kinds)
+        // Relatives of the query, strangers, and lengths on both sides of a batch and of eight columns.
+        let l = family(q, mut seed, 60)?
+        for n in 0..18u64 { l.add(b"t", letters_from(mut seed, n, kinds))? }
+        l.arrange()
+        let rows = gyrase.align.classes(q, l.classes)
+        let exact = gyrase.search.in_full(l.order, rows.len())
+        let truth = Vec.filled(l.len(), 0i32)
+        for hit in l.scan(rows, exact, false, 1) { truth[hit.entry] = hit.score }
+        let rough: Vec<gyrase.search.Hit> = l.scan(rows, gyrase.search.Round { rough: true, ..exact }, false, 1)
+        if rough.len() != l.len() { wrong += 1 }
+        for hit in rough {
+            let true_score = truth[hit.entry]
+            if hit.score < true_score || (true_score >= 255 && hit.score != gyrase.search.UNKNOWN) { wrong += 1 }
+        }
+    } }
+    wrong
+}
+
+test "a rough score is never below the exact one" {
+    provide { std.tasks.PoolTasks } { assert rough_mismatches()? == 0 }
+}
+
 test "leaving out entries that cannot win changes nothing" {
     provide { gyrase.gpu.Metal, std.tasks.PoolTasks } {
         assert hunt_mismatches(.Processor, 700)? == 0
@@ -635,6 +664,7 @@ test "no hit under the E-value limit scores less than the least score" {
     for most in [1.0e-50f64, 0.001, 1.0, 10.0, 1000.0] {
         for query in [5u64, 30, 142, 400, 3000] { for longest in [50u64, 2000, 35000] {
             let least = gyrase.statistics.least_score(most, query, longest, 200000000)
+            assert least > 1
             for score in 1..least {
                 let n = std.num.min(longest, std.num.max(1, (score.to_u64() + 10) / 11))
                 while n <= longest {
@@ -662,7 +692,7 @@ fn gpu_mismatches() -> u64 needs { gyrase.gpu.Metal, std.tasks.Tasks } fails { g
         for m in [0u64, 1, 200] { queries.push(Vec.filled<u8>(m, 'W')) }
         for m in [15u64, 16, 17, 33, 600] { queries.push(letters_from(mut seed, m, if m == 600 { 3 } else { 24 })) }
         for q in queries {
-            let on_gpu: Vec<gyrase.search.Hit> = team.search(q, 0, 0)?
+            let on_gpu: Vec<gyrase.search.Hit> = team.search(q, 0, 0, gyrase.gpu.Opening.new(false))?
             let hits: Vec<gyrase.search.Hit> = full(team.library, q, 0, 2)
             assert hits.len() == team.library.len() && on_gpu.len() == hits.len()
             for k in 0..hits.len() { if hits[k].entry != on_gpu[k].entry || hits[k].score != on_gpu[k].score { wrong += 1 } }

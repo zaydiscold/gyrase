@@ -21,13 +21,17 @@ pub struct Target { entry: u64, letters: u64 }
 @derive(Copy)
 pub struct Job { from: u64, to: u64, first: u64, last: u64 }
 
-/// Work for whichever processor is free. The jobs follow each other and cover the whole list.
-pub struct Round { list: Vec<Target>, jobs: Vec<Job> }
+/// Work for whichever processor is free. The jobs follow each other and cover the whole list. With `rough` a
+/// score may come back too high, up to [[UNKNOWN]], but never too low, which takes half the time.
+pub struct Round { list: Vec<Target>, jobs: Vec<Job>, rough: bool }
+
+/// The score of a target in a rough round that passed what the rough count can hold.
+pub const UNKNOWN: i32 = 1000000000
 
 /// The targets of 1 to `most` letters, and all others.
 pub fn Round.split(r: Round, most: u64) -> (Round, Round) {
-    let usual = Round { list: [], jobs: [] }
-    let others = Round { list: [], jobs: [] }
+    let usual = Round { list: [], jobs: [], rough: r.rough }
+    let others = Round { list: [], jobs: [], rough: r.rough }
     for j in r.jobs {
         let a = usual.list.len()
         let b = others.list.len()
@@ -42,7 +46,7 @@ pub fn Round.split(r: Round, most: u64) -> (Round, Round) {
 pub fn in_full(list: [Candidate], rows: u64) -> Round {
     let targets = Vec.with_capacity<Target>(list.len())
     for c in list { targets.push(Target { entry: c.entry, letters: c.letters }) }
-    Round { jobs: [Job { from: 0, to: rows, first: 0, last: targets.len() }], list: targets }
+    Round { jobs: [Job { from: 0, to: rows, first: 0, last: targets.len() }], list: targets, rough: false }
 }
 
 @derive(Copy)
@@ -103,16 +107,17 @@ fn rows() -> Vec<Row> {
     out
 }
 
-/// The scores of the residues in `used` against four rows of sixteen target letters.
-fn profile(table: [Row], used: [u8], block: [u8], mut dst: [u8]) {
-    for k in 0..4u64 {
+/// The scores of the residues in `used` against `n` rows of sixteen target letters.
+@inline
+fn profile(table: [Row], used: [u8], block: [u8], n: u64, mut dst: [u8]) {
+    for k in 0..n {
         let low = std.simd.u8x16.load(block, k * 16)
         let high = std.simd.u8x16.wrapping_sub(low, std.simd.u8x16.splat(16))
         for r in used {
             let a = r.to_u64()
             let lo = std.simd.u8x16.swizzle(table[a].lo, low)
             let hi = std.simd.u8x16.swizzle(table[a].hi, high)
-            std.simd.u8x16.store(lo | hi, mut dst, a * 64 + k * 16)
+            std.simd.u8x16.store(lo | hi, mut dst, (a * n + k) * 16)
         }
     }
 }
@@ -141,7 +146,7 @@ fn sweep(query: [u8], used: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
     for _ in 0..query.len() { state.push(State { h: zero, gap: zero }) }
     let scores: [u8; 1536] = [0; 1536]
     for block in 0..(packed.len() / 64) {
-        profile(table, used, packed[block * 64..block * 64 + 64], mut scores)
+        profile(table, used, packed[block * 64..block * 64 + 64], 4, mut scores)
         let v0 = zero
         let v1 = zero
         let v2 = zero
@@ -166,6 +171,98 @@ fn sweep(query: [u8], used: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
         }
     }
     std.simd.i8x16.to_array(std.simd.i8x16.max(best, other))
+}
+
+/// Eight columns of sixteen targets, on the way down the query: the cells above and to the left of the next row,
+/// the best gap from above, and the best score so far.
+struct Eight {
+    d0: simd<i8, 16>, d1: simd<i8, 16>, d2: simd<i8, 16>, d3: simd<i8, 16>,
+    d4: simd<i8, 16>, d5: simd<i8, 16>, d6: simd<i8, 16>, d7: simd<i8, 16>,
+    down: simd<i8, 16>, best: simd<i8, 16>,
+}
+
+/// The top of eight columns: nothing scored but `best`, from the columns before.
+fn Eight.new(best: simd<i8, 16>) -> Eight {
+    let zero = std.simd.i8x16.splat(-128)
+    Eight { d0: zero, d1: zero, d2: zero, d3: zero, d4: zero, d5: zero, d6: zero, d7: zero, down: zero, best }
+}
+
+@inline
+fn higher(a: simd<i8, 16>, b: simd<i8, 16>) -> simd<i8, 16> { std.simd.i8x16.max(a, b) }
+
+@inline
+fn pair(diag: simd<i8, 16>, scores: [u8], at: u64) -> simd<i8, 16> { std.simd.i8x16.sat_add(diag, std.simd.i8x16.load(scores, at)) }
+
+/// One row of eight cells in each lane, none of them too low.
+///
+/// All eight share their gaps. The best cell of the row opens one, as if it reached every cell to the right
+/// and all of the next row for the price of the first letter, and a gap that comes in reaches all eight at the
+/// price of the first. That is 4 steps a cell where [[cell]] takes 9.
+@inline
+fn eight(mut s: Eight, old: State, scores: [u8], at: u64) -> State {
+    let c0 = pair(s.d0, scores, at)
+    let c1 = pair(s.d1, scores, at + 16)
+    let c2 = pair(s.d2, scores, at + 32)
+    let c3 = pair(s.d3, scores, at + 48)
+    let c4 = pair(s.d4, scores, at + 64)
+    let c5 = pair(s.d5, scores, at + 80)
+    let c6 = pair(s.d6, scores, at + 96)
+    let c7 = pair(s.d7, scores, at + 112)
+    let top = higher(higher(higher(c0, c1), higher(c2, c3)), higher(higher(c4, c5), higher(c6, c7)))
+    let come = higher(old.gap, s.down)
+    let open = std.simd.i8x16.sat_sub(higher(top, come), std.simd.i8x16.splat(FIRST))
+    let gap = higher(come, open)
+    s.best = higher(s.best, top)
+    s.down = higher(std.simd.i8x16.sat_sub(s.down, std.simd.i8x16.splat(1)), open)
+    s.d0 = old.h
+    s.d1 = higher(c0, gap)
+    s.d2 = higher(c1, gap)
+    s.d3 = higher(c2, gap)
+    s.d4 = higher(c3, gap)
+    s.d5 = higher(c4, gap)
+    s.d6 = higher(c5, gap)
+    s.d7 = higher(c6, gap)
+    State { h: higher(c7, gap), gap: higher(std.simd.i8x16.sat_sub(old.gap, std.simd.i8x16.splat(8)), open) }
+}
+
+/// No less than the best score of each lane of two batches of the same length, less 128. 127 means that it does
+/// not tell. Two at once, because in one alone every row would wait for the row before.
+fn rough_sweep(query: [u8], used: [u8], left: [u8], right: [u8], table: [Row]) -> [[i8; 16]; 2] {
+    let zero = std.simd.i8x16.splat(-128)
+    let state = Vec.with_capacity<State>(query.len() * 2)
+    for _ in 0..query.len() * 2 { state.push(State { h: zero, gap: zero }) }
+    let a = Eight.new(zero)
+    let b = Eight.new(zero)
+    let first: [u8; 3072] = [0; 3072]
+    let second: [u8; 3072] = [0; 3072]
+    for block in 0..left.len() / 128 {
+        profile(table, used, left[block * 128..block * 128 + 128], 8, mut first)
+        profile(table, used, right[block * 128..block * 128 + 128], 8, mut second)
+        a = Eight.new(a.best)
+        b = Eight.new(b.best)
+        for i in 0..query.len() {
+            let at = query[i].to_u64() * 128
+            state[2 * i] = eight(mut a, state[2 * i], first, at)
+            state[2 * i + 1] = eight(mut b, state[2 * i + 1], second, at)
+        }
+    }
+    [std.simd.i8x16.to_array(a.best), std.simd.i8x16.to_array(b.best)]
+}
+
+/// Lays up to 32 targets side by side in two batches, and pushes no less than the score of each.
+fn Library.rough(l: Library, query: [u8], used: [u8], targets: [Target], mut left: Vec<u8>, mut right: Vec<u8>, table: [Row], mut out: Vec<Hit>) {
+    let half = std.num.min(16, targets.len())
+    let size = (targets[0].letters + 7) / 8 * 128
+    l.interleave(targets[0..half], mut left)
+    left.resize_u8(size, PAD)
+    right.truncate(0)
+    if half < targets.len() { l.interleave(targets[half..targets.len()], mut right) }
+    right.resize_u8(size, PAD)
+    let most = rough_sweep(query, used, left, right, table)
+    for k in 0..targets.len() {
+        let m = most[k / 16][k % 16]
+        out.push(Hit { entry: targets[k].entry, score: if m == 127 { UNKNOWN } else { m.to_i32() + 128 } })
+    }
 }
 
 /// [[cell]] with 16 bits. A score of 0 is stored as -32768.
@@ -287,6 +384,10 @@ fn used_in(rows: [u8]) -> Vec<u8> {
 /// long ones are, and the processor from the back, until they meet.
 pub struct Between { priv ends: std.sync.Atomic<u64> }   // first target left, and in the high half the end
 
+/// The end of a list that a processor works from.
+@derive(Copy, Eq)
+pub enum Side { Front, Back }
+
 pub fn Between.new(first: u64, end: u64) -> Between { Between { ends: std.sync.Atomic.new((end << 32) | first) } }
 
 /// The first target left and the end. Both only ever move towards each other.
@@ -306,7 +407,8 @@ pub fn Between.take_until(b: Between, until: u64) -> bool {
 }
 
 /// Takes up to `count` targets of one job off the front or the back. The two numbers are equal when none are left.
-fn Between.take(b: Between, count: u64, front: bool, jobs: [Job]) -> (u64, u64, Job) {
+fn Between.take(b: Between, count: u64, side: Side, jobs: [Job]) -> (u64, u64, Job) {
+    let front = side == .Front
     loop {
         let now = b.ends.load(.Relaxed)
         let first = now & 4294967295
@@ -323,21 +425,26 @@ fn Between.take(b: Between, count: u64, front: bool, jobs: [Job]) -> (u64, u64, 
 }
 
 /// Scores targets of a round until none are left in `b`. `query` holds rows of BLOSUM62.
-pub fn Library.share(l: Library, query: [u8], r: Round, b: Between, front: bool, high: bool, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+pub fn Library.share(l: Library, query: [u8], r: Round, b: Between, side: Side, high: bool, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let table = rows()
     let used: Vec<Vec<u8>> = []
     for j in r.jobs { used.push(used_in(query[j.from..j.to])) }
-    let batch = if high { 8u64 } else { 16 }
+    let batch = if r.rough { 32u64 } else if high { 8 } else { 16 }
     let found = std.tasks.par_map_dynamic(crew(threads, (r.list.len() + batch - 1) / batch), 1) { _ =>
         let mine: Vec<Hit> = []
         let packed: Vec<u8> = []
+        let other: Vec<u8> = []
         loop {
-            let (from, to, job) = b.take(batch, front, r.jobs)
+            let (from, to, job) = b.take(batch, side, r.jobs)
             if from == to { break }
             let which = 0u64
             while r.jobs[which].last < to { which += 1 }
-            l.interleave(r.list[from..to], mut packed)
-            score(query[job.from..job.to], used[which], r.list[from..to], packed, table, high, mut mine)
+            let rows = query[job.from..job.to]
+            if r.rough { l.rough(rows, used[which], r.list[from..to], mut packed, mut other, table, mut mine) }
+            else {
+                l.interleave(r.list[from..to], mut packed)
+                score(rows, used[which], r.list[from..to], packed, table, high, mut mine)
+            }
         }
         mine
     }
@@ -349,5 +456,5 @@ pub fn Library.share(l: Library, query: [u8], r: Round, b: Between, front: bool,
 /// The score of every target of a round, in no particular order.
 pub fn Library.scan(l: Library, query: [u8], r: Round, high: bool, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     // Longest first, so that no thread starts a long batch at the very end.
-    l.share(query, r, Between.new(0, r.list.len()), true, high, threads)
+    l.share(query, r, Between.new(0, r.list.len()), .Front, high, threads)
 }
