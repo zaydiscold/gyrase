@@ -88,11 +88,19 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
         if !gyrase.command.flush(mut out)? { return }
     }
     sheet.foot(mut out)
-    if a.verbose { std.sys.Stdio.eprintln("gyrase: ${mask.method}: kept ${columns.len()} of ${aligned.columns} columns of ${aligned.len()} sequences") }
+    if a.verbose { std.sys.Stdio.eprintln("gyrase: ${mask.method.name()}: kept ${columns.len()} of ${aligned.columns} columns of ${aligned.len()} sequences") }
     if columns.len() < gyrase.prune.at_least(a.keep / 100.0, aligned.columns) {
         std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: only ${columns.len()} columns hold a letter, fewer than --keep asks for")
     }
     if blank > 0 { std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: $blank of ${aligned.len()} sequences have no letter left") }
+}
+
+/// The name the command line has for it.
+fn Method.name(m: Method) -> str {
+    for name in Method.choices() {
+        if (Method.read([name.clone()]) catch { _ => .None }) == m { return name.clone() }
+    }
+    ""
 }
 
 fn filled(line: [u8]) -> bool {
