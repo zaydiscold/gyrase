@@ -34,6 +34,7 @@ jobs:
           echo "$PWD/blood" >> "$GITHUB_PATH"
           python -m pip install -q biopython==1.89
       - run: blood lint
-      - run: blood test
+      # A virtual GPU compiles every kernel from nothing, which takes longer than the usual 30 seconds.
+      - run: blood test --timeout=300
       - run: blood build gyrase.main -o bin/gyrase
       - run: python tools/crosscheck.py bin/gyrase "$RUNNER_TEMP/tools/seqkit"

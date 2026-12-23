@@ -1,6 +1,6 @@
 # gyrase
 
-Fast tools for DNA, RNA and protein sequence files, written in [Blood](https://blood-lang.org). One 1 MB program and a library you can build on.
+Fast tools for DNA, RNA and protein sequence files, written in [Blood](https://blood-lang.org). One 1.3 MB program and a library you can build on.
 
 Named after the enzyme that takes the twist out of DNA so it can be copied at speed.
 
@@ -16,6 +16,17 @@ Finding the most similar proteins among all 576,073 in Swiss-Prot, on an M4 Pro 
 
 So 2.3 to 10 times faster than the other exact tools on the processor, and 5 to 14 times on the GPU. BLAST needs an
 index built beforehand; the others read the plain FASTA file.
+
+Dropping the badly aligned sequences from an alignment, by the rule of [trimAl](https://github.com/inab/trimal)'s
+`-resoverlap 0.75 -seqoverlap 80`, 5,000 letters per sequence:
+
+| Sequences | gyrase prune | pytrimal 0.8.5 | trimAl 1.5.1 |
+|---|---|---|---|
+| 1,000 | **0.01 s** | 1.8 s | 12 s |
+| 4,000 | **0.02 s** | 12 s | 194 s |
+| 200,000 | **0.7 s** | about 8 hours (estimate) | over 5 days (estimate) |
+
+That gain comes from a better method, not from the language: see [the findings](docs/findings.md#alignment-filter).
 
 Against [seqkit](https://github.com/shenwei356/seqkit), a fast and widely used toolkit written in Go, with identical output:
 
@@ -42,6 +53,7 @@ bin/gyrase align examples/hba_human.fa examples/globins.fa
 | `gyrase kmers -k 21 -n 20 FILE` | count k-mers on both strands, k up to 31 |
 | `gyrase align QUERY TARGETS` | best local match; `--global` for end to end, `--dna` for DNA |
 | `gyrase search QUERIES LIBRARY` | the most similar proteins in a library, exactly, on every core; `--gpu` on a Mac |
+| `gyrase prune ALIGNMENT` | drop sequences that line up badly with the rest, then columns left empty |
 | `gyrase protein FILE` | mass, pI, charge at pH 7, hydropathy, absorbance at 280 nm |
 
 FASTA and FASTQ, plain or gzipped, or `-` for standard input. Files are read a piece at a time, so a file
@@ -62,6 +74,7 @@ old Mac line ends. A bgzip file without its end marker gets a warning.
 | `gyrase.align` | affine-gap alignment, BLOSUM62 |
 | `gyrase.search` | exact protein search, 16 targets per instruction |
 | `gyrase.gpu` | the same search on an Apple GPU, through Metal |
+| `gyrase.prune` | the alignment filter |
 | `gyrase.protein` | protein properties |
 | `gyrase.stats` | file summaries |
 
@@ -71,9 +84,11 @@ old Mac line ends. A bgzip file without its end marker gets a warning.
 Biopython, seqkit or a direct count on seeded random data, and re-scores each alignment from its CIGAR:
 
 ```sh
-uv run --with biopython python tools/crosscheck.py bin/gyrase /path/to/seqkit
+uv run --with biopython python tools/crosscheck.py bin/gyrase /path/to/seqkit [/path/to/trimal]
 uv run --with biopython python tools/awkward.py bin/gyrase /path/to/seqkit
 ```
+
+Which slow tools are worth rewriting next, with the evidence, is in [docs/candidates.md](docs/candidates.md).
 
 ## Limits
 
@@ -82,6 +97,8 @@ uv run --with biopython python tools/awkward.py bin/gyrase /path/to/seqkit
 - `search` holds the library in memory (about 700 MB for Swiss-Prot) and gives scores, not alignments; run
   `align` on the hits for those. Its E-values skip BLAST's length correction, so they are a little larger.
   `U` (selenocysteine) and `O` count as `X`.
+- `prune` holds the alignment in memory, so it needs about the size of the file. It is one of trimAl's filters, not
+  a replacement for trimAl.
 - `align` is exact and uses one byte per cell, capped at 2 billion cells (about 44,000 by 44,000
   letters). It is for genes and proteins, not whole genomes.
 - Qualities are read as Phred+33.

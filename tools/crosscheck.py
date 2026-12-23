@@ -1,8 +1,9 @@
 """Compare gyrase with Biopython and seqkit on seeded random data.
 
-usage: python crosscheck.py GYRASE SEQKIT
+usage: python crosscheck.py GYRASE SEQKIT [TRIMAL]
 """
 import collections, gzip, math, os, random, subprocess, sys, tempfile
+from fractions import Fraction
 from Bio.Align import PairwiseAligner, substitution_matrices
 from Bio.Seq import Seq
 from Bio.SeqUtils.ProtParam import ProteinAnalysis
@@ -196,6 +197,35 @@ with tempfile.TemporaryDirectory() as d:
             f.write(f">b{i} >not a record{end}" + "".join(seq[k:k + width] + end for k in range(0, len(seq), width)))
     piped = subprocess.run([gyrase, "search", "-n", "0", p("few.fa"), "-"], stdin=open(p("big.fa")), check=True, capture_output=True, text=True).stdout
     expect(f"a {os.path.getsize(p('big.fa')) >> 20} MB library read in pieces vs in order", 9000, [] if piped == run(gyrase, "search", "-n", "0", p("few.fa"), p("big.fa")) and piped.count("\n") == 9001 else ["output differs"])
+
+    # the alignment filter against its definition in exact fractions, and against trimAl if there is one
+    trimal, wrong, other, n, ties = sys.argv[3] if len(sys.argv) > 3 else None, [], [], 0, 0
+    for case in range(300):
+        letters, unknown = ("ACGT", "N") if case % 2 else (AA, "X")
+        rows, width = rng.choice((1, 2, 3, 9, 26, 60, 300)), rng.choice((1, 15, 16, 17, 80, 250))
+        full = [rng.random() for _ in range(width)]
+        seqs = ["".join("-" if rng.random() < f * (.2 + 1.1 * i / rows) else unknown if rng.random() < .08 else rng.choice(letters)
+                        for f in full) for i in range(rows)]
+        share, percent = rng.choice(("0", "0.3", "0.55", "0.6", "0.75", "1")), rng.choice(("0", "25", "50", "60", "80", "100"))
+        fasta(p("a.fa"), [(f"s{i}", s) for i, s in enumerate(seqs)])
+        got = read_fasta(run(gyrase, "prune", "-r", share, "-s", percent, "-t", rng.choice("0137"), p("a.fa")))
+        # trimAl guesses DNA or protein its own way; so does gyrase, by the share of A, C, G, T, U and N
+        text = "".join(seqs).replace("-", "")
+        what = "N" if sum(map(text.count, "ACGTUN")) * 10 > len(text) * 7 else "X"
+        kinds = [["-" if c == "-" else "?" if c == what else "A" for c in s] for s in seqs]
+        counts = [collections.Counter(col) for col in zip(*kinds)]
+        stay = [i for i, k in enumerate(kinds) if set(k) != {"-"} and
+                sum(counts[j][c] - 1 >= Fraction(share) * (rows - 1) for j, c in enumerate(k)) * 100 >= int(percent) * width]
+        cols = [j for j in range(width) if any(seqs[i][j] != "-" for i in stay)]
+        want = {f"s{i}": "".join(seqs[i][j] for j in cols) for i in stay}
+        if got != want: wrong.append((case, rows, width, share, percent))
+        # trimAl keeps the share as a 32-bit number, so it can miss by one where the share is met exactly
+        if (Fraction(share) * (rows - 1)).denominator == 1 and share not in ("0", "0.75", "1"): ties += 1
+        elif trimal:
+            n += 1
+            if read_fasta(run(trimal, "-in", p("a.fa"), "-resoverlap", share, "-seqoverlap", percent, "-fasta")) != want: other.append((case, rows, width, share, percent))
+    expect("alignment filter vs its definition", 300, wrong)
+    if trimal: expect(f"alignment filter vs trimAl ({ties} exact ties left out)", n, other)
 
     # protein properties against Biopython
     prots = {f"p{i}": pick(AA, rng.randint(2, 600)) for i in range(500)}

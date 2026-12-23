@@ -150,7 +150,7 @@ pub fn load_pieces(path: str, size: u64, threads: u64) -> Option<Library>
 }
 
 /// One number for each thread that shares `jobs` jobs.
-fn crew(threads: u64, jobs: u64) -> Vec<u64> {
+pub fn crew(threads: u64, jobs: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..std.num.min(threads, jobs) { out.push(i) }
     out

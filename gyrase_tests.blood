@@ -474,3 +474,56 @@ test "the GPU agrees with the processor at every chain length" {
     if !(std.os.target() is .MacOs) { return }
     provide { gyrase.gpu.Metal, std.tasks.PoolTasks } { assert gpu_mismatches()? == 0 }
 }
+
+/// The rows an alignment keeps, with the columns that go gone.
+fn pruned(rows: [[u8]], residue: f64, sequence: f64, threads: u64) -> str needs { std.tasks.Tasks } fails { gyrase.prune.Uneven } {
+    let a = gyrase.prune.Alignment.new()
+    for r in rows { a.add(b"r", r)? }
+    let kept = a.prune(residue, sequence, threads)
+    let out = std.bytes.Bytes.new()
+    for row in kept.rows {
+        out.push_str("$row:")
+        a.cut(row, kept.columns, mut out)
+        out.push_byte('|')
+    }
+    text(out)
+}
+
+test "prune drops the sequence that lines up badly, then the columns only it filled" {
+    provide { std.tasks.PoolTasks } {
+        let rows: [[u8]] = [b"MKLV--WERT", b"MKLV--WERT", b"MK------RT", b"MKLV--WEXT", b"M-----AQ--", b"MKLVGG----"]
+        assert pruned(rows, 0.5, 80.0, 2)? == "0:MKLVWERT|1:MKLVWERT|3:MKLVWEXT|"
+        assert pruned(rows, 0.0, 0.0, 1)?.len() == 6 * 13
+        assert pruned(rows, 1.0, 100.0, 2)? == ""
+    }
+}
+
+test "prune treats lower case, dots and unknown letters as what they mean" {
+    provide { std.tasks.PoolTasks } {
+        let upper: [[u8]] = [b"ACGTNN--ACGT", b"ACGTNNA-ACGT", b"ACGTACA-ACGT", b"--GTNN--AC--"]
+        let lower: [[u8]] = [b"acgtnn..acgt", b"acgtnna.acgt", b"acgtaca.acgt", b"..gtnn..ac.."]
+        assert pruned(upper, 0.6, 70.0, 1)? == "0:ACGTNN-ACGT|1:ACGTNNAACGT|2:ACGTACAACGT|"
+        assert pruned(lower, 0.6, 70.0, 1)? == "0:acgtnn.acgt|1:acgtnnaacgt|2:acgtacaacgt|"
+    }
+}
+
+test "prune handles nothing, one sequence, and sequences of only gaps" {
+    provide { std.tasks.PoolTasks } {
+        assert pruned([], 0.5, 50.0, 1)? == ""
+        assert pruned([b"AC-T"], 1.0, 100.0, 1)? == "0:ACT|"
+        assert pruned([b"", b""], 0.5, 50.0, 1)? == ""
+        assert pruned([b"---", b"A--", b"---"], 0.5, 60.0, 1)? == "1:A|"
+        let refused = try { pruned([b"ACGT", b"ACG"], 0.5, 50.0, 1)?.len() } catch { e => { assert e.record == 2 && e.letters == 3 && e.columns == 4; 999 } }
+        assert refused == 999
+    }
+}
+
+test "a share that lands on a whole number means that number" {
+    assert gyrase.prune.at_least(0.6, 25) == 15
+    assert gyrase.prune.at_least(0.55, 20) == 11
+    assert gyrase.prune.at_least(0.14, 50) == 7
+    assert gyrase.prune.at_least(0.75, 3) == 3
+    assert gyrase.prune.at_least(0.0, 9) == 0
+    assert gyrase.prune.at_least(1.0, 199999) == 199999
+    for n in 1..2000u64 { for p in 0..101u64 { assert gyrase.prune.at_least(p.to_f64() / 100.0, n) == (n * p + 99) / 100 } }
+}

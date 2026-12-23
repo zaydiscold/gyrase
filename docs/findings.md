@@ -102,6 +102,50 @@ Slightly. Hemoglobin against Swiss-Prot, counting proteins named as globins that
 
 One family, one query, judged by protein name. It is a hint, not a benchmark.
 
+## Alignment filter
+
+trimAl's `-resoverlap R -seqoverlap S` keeps a sequence when at least S% of its positions are good. A position is good
+when at least R of the other sequences have the same kind of thing in that column: a letter, a gap, or an unknown
+(`N` or `X`). A user reported it unfinished after 16 hours on about 200,000 sequences of 5,000 letters
+([trimal#127](https://github.com/inab/trimal/issues/127), 14 March 2026, open).
+
+trimAl compares every sequence with every other one. That is not needed: how many sequences have a gap in a column is
+the same number whoever asks. `gyrase prune` counts each column once, then looks each position up. `prune.blood` was
+written from trimAl's documentation and its output, not its code, which is under the GPL.
+
+### Is it right
+
+`crosscheck.py` compares 300 random alignments with the definition in exact fractions: 300 of 300. Against trimAl 1.5.1,
+1,797 of 1,800 random alignments gave the same file, byte for byte. So did 1,000, 2,000 and 4,000 sequences of 5,000
+letters. The three others are the first of these differences:
+
+| Case | trimAl 1.5.1 | gyrase |
+|---|---|---|
+| 26 sequences, `-resoverlap 0.6`, 15 of the other 25 agree | not enough: it stores 0.6 as 0.60000002 and asks for 16 | enough, 15 of 25 is 0.6 |
+| lower case `n` or `x` (MAFFT writes DNA in lower case) | a letter | unknown, like `N` and `X` |
+| `.` for a gap | a letter | a gap |
+| DNA or protein | its own guess | DNA when over 70% of letters are A, C, G, T, U or N |
+
+The first was found by trying 210 combinations of sequence count and threshold: trimAl is off by one in 3 of them.
+
+### Speed
+
+M4 Pro, load average 37 to 53, synthetic DNA alignments of 5,000 columns where one sequence in ten lines up badly.
+gyrase: median of 8 runs, whole program, output to /dev/null. trimAl: processor time of one run. pytrimal
+0.8.5, the vectorised version: one run, loading included.
+
+| Sequences | gyrase | pytrimal | trimAl |
+|---|---|---|---|
+| 500 | 0.01 s | 0.42 s | 2.7 s |
+| 1,000 | 0.014 s | 1.8 s | 11.5 s |
+| 2,000 | 0.014 s | 4.4 s | 45.5 s |
+| 4,000 | 0.019 s | 12.1 s | 193 s |
+| 200,000 (1 GB) | 0.49 s, or 0.73 s written to disk | | |
+
+Both others take about four times as long for twice the sequences. Carried on to 200,000 that is 5.6 days for trimAl and 8 hours
+for pytrimal; those two are estimates, nobody waited. gyrase used 1.0 GB of memory there. With one thread it took 0.57 s, so
+neither the cores nor the language explain the gain. The same method would be about as fast in C++.
+
 ## Damaged files
 
 The 45 awkward files in `tools/awkward.py` through `gyrase stats`, `seqkit stats` 2.14.0 and Biopython 1.89. Where they part:

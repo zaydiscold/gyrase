@@ -1,0 +1,242 @@
+/// Drops the sequences of an alignment that line up badly with the rest, by the rule of trimAl's
+/// `-resoverlap` and `-seqoverlap` (Capella-Gutierrez 2009).
+///
+/// Every position is a letter, a gap (`-` or `.`) or unknown (`N` in DNA and RNA, `X` in protein).
+/// It is good when enough of the other sequences have the same of the three in that column, and a
+/// sequence stays when enough of its positions are good. Counting each column once is enough to know
+/// that, so the time grows with the size of the alignment and not with the square of its sequences.
+namespace gyrase.prune
+
+/// Rows are padded to a multiple of this, so the loops never meet a partial block.
+const LANES: u64 = 16
+/// Rows a byte can count.
+const BLOCK: u64 = 255
+/// Rows that are looked at to tell DNA from protein.
+const SAMPLE: u64 = 1000
+
+pub struct Alignment {
+    /// Letters of every sequence.
+    columns: u64,
+    priv stride: u64,
+    priv rows: Vec<u8>,
+    priv names: std.bytes.Bytes,
+    priv ends: Vec<u64>,
+}
+
+/// What stays: rows in file order, and the columns that hold more than gaps in those rows.
+pub struct Kept { rows: Vec<u64>, columns: Vec<u64> }
+
+/// 1 for each column where a letter, a gap or an unknown is good.
+struct Good { letter: Vec<u8>, gap: Vec<u8>, unknown: Vec<u8> }
+
+struct Counts { gap: Vec<u32>, unknown: Vec<u32> }
+
+struct Judged { rows: Vec<u64>, filled: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct Uneven { record: u64, letters: u64, columns: u64 }
+
+pub fn Alignment.new() -> Alignment {
+    Alignment { columns: 0, stride: 0, rows: [], names: std.bytes.Bytes.new(), ends: [] }
+}
+
+pub fn Alignment.len(a: Alignment) -> u64 { a.ends.len() }
+
+pub fn Alignment.name(a: Alignment, row: u64) -> [u8] {
+    a.names.view_of()[if row == 0 { 0u64 } else { a.ends[row - 1] }..a.ends[row]]
+}
+
+pub fn Alignment.row(a: Alignment, row: u64) -> [u8] {
+    a.rows.view_of()[row * a.stride..row * a.stride + a.columns]
+}
+
+pub fn Alignment.add(mut a: Alignment, name: [u8], seq: [u8]) fails { Uneven } {
+    if a.ends.is_empty() {
+        a.columns = seq.len()
+        a.stride = (seq.len() + LANES - 1) / LANES * LANES
+    }
+    if seq.len() != a.columns { fail Uneven { record: a.ends.len() + 1, letters: seq.len(), columns: a.columns } }
+    let at = a.rows.len()
+    a.rows.resize_u8(at + a.stride, '-')
+    a.rows.copy_from_slice(at, seq, 0, seq.len())
+    a.names.push_bytes(name)
+    a.ends.push(a.names.len())
+}
+
+pub fn load(path: str) -> Alignment
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, path)?
+    let rec = gyrase.fastx.Record.new()
+    let a = Alignment.new()
+    while reader.next(input, mut rec)? {
+        try { a.add(rec.name, rec.seq)? } catch {
+            Uneven { record, letters, columns } => fail gyrase.stream.Broken {
+                path: path.clone(),
+                why: "record $record has $letters letters and the first has $columns, so this is not an alignment",
+            },
+        }
+    }
+    a
+}
+
+/// The letter that means "unknown", in lower case: `n` when more than 7 in 10 letters are A, C, G, T,
+/// U or N, otherwise `x`.
+pub fn Alignment.unknown(a: Alignment) -> u8 {
+    let seen: [u64; 256] = [0; 256]
+    let step = a.len() / SAMPLE + 1
+    let i = 0u64
+    while i < a.len() {
+        for b in a.row(i) { seen[lower(b).to_u64()] += 1 }
+        i += step
+    }
+    let all = 0u64
+    for b in 0..256u64 { all += seen[b] }
+    for b in b"-." { all -= seen[b.to_u64()] }
+    let bases = 0u64
+    for b in b"acgtun" { bases += seen[b.to_u64()] }
+    if bases * 10 > all * 7 { 'n' } else { 'x' }
+}
+
+@inline
+fn lower(b: u8) -> u8 { b | 0x20 }
+
+/// The smallest count that is at least `share` of `whole`. Decimal shares such as 0.6 have no exact
+/// binary form, so a share that lands within a billionth of a whole number means that number.
+pub fn at_least(share: f64, whole: u64) -> u64 {
+    std.num.max(std.f64.ceil(share * whole.to_f64() - 0.000000001), 0.0).to_u64()
+}
+
+/// Rows whose good positions reach `sequence` percent, where a position is good when the share of the
+/// other rows with the same kind of thing there reaches `residue`. A row of nothing but gaps goes too.
+pub fn Alignment.prune(a: Alignment, residue: f64, sequence: f64, threads: u64) -> Kept needs { std.tasks.Tasks } {
+    if a.len() == 0 { return Kept { rows: [], columns: [] } }
+    let unknown = a.unknown()
+    let good = a.good(a.count(unknown, threads), at_least(residue, a.len() - 1))
+    let need = at_least(sequence / 100.0, a.columns)
+    let blocks = (a.len() + BLOCK - 1) / BLOCK
+    let next = std.sync.Atomic.new(0u64)
+    let judged = std.tasks.par_map_dynamic(gyrase.search.crew(threads, blocks), 1) { _ =>
+        let mine = Judged { rows: [], filled: Vec.filled(a.stride, 0) }
+        loop {
+            let b = next.fetch_add(1, .Relaxed)
+            if b >= blocks { break }
+            for row in b * BLOCK..std.num.min((b + 1) * BLOCK, a.len()) {
+                if a.score(row, unknown, good) >= need { mine.keep(a, row) }
+            }
+        }
+        mine
+    }
+    let rows: Vec<u64> = []
+    let filled = Vec.filled<u8>(a.stride, 0)
+    for j in judged {
+        for row in j.rows { rows.push(row) }
+        for c in 0..a.columns { filled[c] |= j.filled[c] }
+    }
+    rows.sort()
+    let columns: Vec<u64> = []
+    for c in 0..a.columns { if filled[c] != 0 { columns.push(c) } }
+    Kept { rows, columns }
+}
+
+/// Gaps and unknowns of every column.
+fn Alignment.count(a: Alignment, unknown: u8, threads: u64) -> Counts needs { std.tasks.Tasks } {
+    let blocks = (a.len() + BLOCK - 1) / BLOCK
+    let next = std.sync.Atomic.new(0u64)
+    let counted = std.tasks.par_map_dynamic(gyrase.search.crew(threads, blocks), 1) { _ =>
+        let mine = Counts { gap: Vec.filled(a.stride, 0), unknown: Vec.filled(a.stride, 0) }
+        let gap = Vec.filled<u8>(a.stride, 0)
+        let other = Vec.filled<u8>(a.stride, 0)
+        loop {
+            let b = next.fetch_add(1, .Relaxed)
+            if b >= blocks { break }
+            for row in b * BLOCK..std.num.min((b + 1) * BLOCK, a.len()) { a.tally(row, unknown, mut gap, mut other) }
+            for c in 0..a.stride {
+                mine.gap[c] += gap[c].to_u32()
+                mine.unknown[c] += other[c].to_u32()
+                gap[c] = 0
+                other[c] = 0
+            }
+        }
+        mine
+    }
+    let sum = Counts { gap: Vec.filled(a.stride, 0), unknown: Vec.filled(a.stride, 0) }
+    for part in counted {
+        for c in 0..a.stride { sum.gap[c] += part.gap[c]; sum.unknown[c] += part.unknown[c] }
+    }
+    sum
+}
+
+/// Adds one row to counts that hold at most 255.
+fn Alignment.tally(a: Alignment, row: u64, unknown: u8, mut gap: [u8], mut other: [u8]) {
+    let one = std.simd.u8x16.splat(1)
+    let none = std.simd.u8x16.splat(0)
+    let line = a.rows.view_of()[row * a.stride..(row + 1) * a.stride]
+    let at = 0u64
+    while at < a.stride {
+        let v = std.simd.u8x16.load(line, at) | std.simd.u8x16.splat(0x20)
+        let g = std.simd.u8x16.select(std.simd.u8x16.in_range(v, '-', '.'), one, none)
+        let u = std.simd.u8x16.select(std.simd.u8x16.in_range(v, unknown, unknown), one, none)
+        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(std.simd.u8x16.load(gap, at), g), mut gap, at)
+        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(std.simd.u8x16.load(other, at), u), mut other, at)
+        at += LANES
+    }
+}
+
+/// What is good where, if `need` other rows must agree. Padding is never good.
+fn Alignment.good(a: Alignment, n: Counts, need: u64) -> Good {
+    let g = Good { letter: Vec.filled(a.stride, 0), gap: Vec.filled(a.stride, 0), unknown: Vec.filled(a.stride, 0) }
+    // A row does not count itself.
+    let enough = need + 1
+    for c in 0..a.columns {
+        let gap = n.gap[c].to_u64()
+        let unknown = n.unknown[c].to_u64()
+        g.gap[c] = if gap >= enough { 1 } else { 0 }
+        g.unknown[c] = if unknown >= enough { 1 } else { 0 }
+        g.letter[c] = if a.len() - gap - unknown >= enough { 1 } else { 0 }
+    }
+    g
+}
+
+/// How many positions of a row are good.
+fn Alignment.score(a: Alignment, row: u64, unknown: u8, good: Good) -> u64 {
+    let one = std.simd.u8x16.splat(1)
+    let sum = std.simd.u32x4.splat(0)
+    let line = a.rows.view_of()[row * a.stride..(row + 1) * a.stride]
+    let at = 0u64
+    while at < a.stride {
+        let v = std.simd.u8x16.load(line, at) | std.simd.u8x16.splat(0x20)
+        let rest = std.simd.u8x16.select(std.simd.u8x16.in_range(v, unknown, unknown),
+            std.simd.u8x16.load(good.unknown, at), std.simd.u8x16.load(good.letter, at))
+        let hit = std.simd.u8x16.select(std.simd.u8x16.in_range(v, '-', '.'), std.simd.u8x16.load(good.gap, at), rest)
+        sum = std.simd.u8x16.udot(sum, hit, one)
+        at += LANES
+    }
+    let total = 0u64
+    for x in std.simd.u32x4.to_array(sum) { total += x.to_u64() }
+    total
+}
+
+/// Keeps a row, unless it is all gaps, and marks the columns where it has something else.
+fn Judged.keep(mut j: Judged, a: Alignment, row: u64) {
+    let any = std.simd.u8x16.splat(0)
+    let line = a.rows.view_of()[row * a.stride..(row + 1) * a.stride]
+    let at = 0u64
+    while at < a.stride {
+        let v = std.simd.u8x16.load(line, at)
+        let some = std.simd.u8x16.select(std.simd.u8x16.in_range(v, '-', '.'), std.simd.u8x16.splat(0), std.simd.u8x16.splat(1))
+        std.simd.u8x16.store(std.simd.u8x16.load(j.filled, at) | some, mut j.filled, at)
+        any |= some
+        at += LANES
+    }
+    for x in std.simd.u8x16.to_array(any) { if x != 0 { j.rows.push(row); return } }
+}
+
+/// The kept columns of one row.
+pub fn Alignment.cut(a: Alignment, row: u64, columns: [u64], mut out: std.bytes.Bytes) {
+    let line = a.row(row)
+    if columns.len() == line.len() { out.push_bytes(line); return }
+    for c in columns { out.push_byte(line[c]) }
+}

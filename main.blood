@@ -68,9 +68,23 @@ pub struct SearchArgs {
     library: str,
 }
 
+@derive(cli.Command)
+pub struct PruneArgs {
+    @cli.Command(short: "r", help: "Share of the other sequences that must agree on a position, 0 to 1", default: "0.75")
+    residue: f64,
+    @cli.Command(short: "s", help: "Percent of its positions that a sequence needs to have agreed on, 0 to 100", default: "80")
+    sequence: f64,
+    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
+    threads: u64,
+    @cli.Command(short: "w", help: "Letters per line, 0 for one line", default: "60")
+    width: u64,
+    @cli.Command(positional: true, help: "Aligned FASTA file")
+    file: str,
+}
+
 /// Fast biology on sequence files.
 @derive(cli.Command)
-@cli.Command(name: "gyrase", version: "0.2.0")
+@cli.Command(name: "gyrase", version: "0.3.0")
 pub enum Command {
     @cli.Command(help: "Count, length, N50, GC and quality of each file")
     Stats { args: StatsArgs },
@@ -86,6 +100,8 @@ pub enum Command {
     Search { args: SearchArgs },
     @cli.Command(help: "Mass, pI, charge, hydropathy and absorbance of proteins")
     Protein { args: ProteinArgs },
+    @cli.Command(help: "Drop sequences that line up badly from an alignment")
+    Prune { args: PruneArgs },
 }
 
 /// A bad argument that the parser cannot see by itself.
@@ -117,6 +133,7 @@ fn run(c: Command, mut out: std.bytes.Bytes)
         .Align { args: a } => align(a, mut out)?,
         .Search { args: a } => search(a, mut out)?,
         .Protein { args: a } => protein(a, mut out)?,
+        .Prune { args: a } => prune(a, mut out)?,
     }
 }
 
@@ -312,6 +329,26 @@ fn search(a: SearchArgs, mut out: std.bytes.Bytes)
     library.pack(threads)
     while queries.next(qin, mut q)? {
         if !report(q, library, library.search(q.seq, a.top, threads), mut out)? { return }
+    }
+}
+
+fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
+    // Written so that a NaN is refused too.
+    if !(a.residue >= 0.0 && a.residue <= 1.0) { fail Refused { why: "--residue must be 0 to 1" } }
+    if !(a.sequence >= 0.0 && a.sequence <= 100.0) { fail Refused { why: "--sequence must be 0 to 100" } }
+    let aligned = gyrase.prune.load(a.file)?
+    let kept = aligned.prune(a.residue, a.sequence, if a.threads == 0 { 256 } else { a.threads })
+    let line = std.bytes.Bytes.new()
+    for row in kept.rows {
+        line.clear()
+        aligned.cut(row, kept.columns, mut line)
+        gyrase.fastx.write_fasta(aligned.name(row), line, a.width, mut out)
+        if !flush_if_full(mut out)? { return }
+    }
+    if kept.rows.is_empty() && aligned.len() > 0 {
+        std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: no sequence reached ${a.sequence}% at an overlap of ${a.residue}")
     }
 }
 
