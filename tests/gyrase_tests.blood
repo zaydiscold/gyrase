@@ -522,11 +522,18 @@ test "no residue scores more than its highest score" {
     }
 }
 
-test "the least score is the first that chance gives seldom enough" {
-    for most in [1.0e-50f64, 0.001, 1.0, 10.0, 1.0e9] {
-        let s = gyrase.search.least_score(most, 300, 200000000)
-        assert gyrase.search.expected(s, 300, 200000000) <= most
-        assert s == 0 || gyrase.search.expected(s - 1, 300, 200000000) > most
+test "no hit under the E-value limit scores less than the least score" {
+    for most in [1.0e-50f64, 0.001, 1.0, 10.0, 1000.0] {
+        for query in [5u64, 30, 142, 400, 3000] { for longest in [50u64, 2000, 35000] {
+            let least = gyrase.statistics.least_score(most, query, longest, 200000000)
+            for score in 1..least {
+                let n = std.num.min(longest, std.num.max(1, (score.to_u64() + 10) / 11))
+                while n <= longest {
+                    assert gyrase.statistics.expected(score, query, n, 200000000) > most
+                    n += 1 + n / 8
+                }
+            }
+        } }
     }
 }
 

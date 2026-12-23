@@ -1,0 +1,95 @@
+namespace align_tests
+
+const DNA: gyrase.align.Scoring = gyrase.align.Scoring.Dna { same: 2, differ: -3 }
+
+fn letters(mut random: std.Tape, most: u64, kinds: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..random.pick(most) { v.push(kinds[random.pick(kinds.len())]) }
+    v
+}
+
+/// A copy with some letters changed, left out or put in, so that the best path has gaps.
+fn relative(of: [u8], mut random: std.Tape, kinds: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for c in of {
+        let what = random.pick(12)
+        if what == 0 { continue }
+        if what == 1 { for _ in 0..random.pick(6) { v.push(kinds[random.pick(kinds.len())]) } }
+        v.push(if what == 2 { kinds[random.pick(kinds.len())] } else { c })
+    }
+    v
+}
+
+/// Walks the path and adds up what each step is worth.
+fn worth(query: [u8], target: [u8], a: gyrase.align.Alignment, o: gyrase.align.Options) -> i32 {
+    let table = gyrase.align.class_table()
+    let i = a.query_from
+    let j = a.target_from
+    let sum = 0i32
+    let same = 0u64
+    let before: u8 = '='
+    for step in a.steps {
+        if step == '=' || step == 'X' {
+            sum += match o.scoring {
+                .Blosum62 => gyrase.align.BLOSUM62[table[query[i].to_u64()].to_u64() * 24 + table[target[j].to_u64()].to_u64()],
+                .Dna { same, differ } => if query[i] == target[j] { same } else { differ },
+            }
+            assert (step == '=') == (query[i] == target[j])
+            if step == '=' { same += 1 }
+            i += 1
+            j += 1
+        } else {
+            if step != before { sum -= o.open }
+            sum -= o.extend
+            if step == 'I' { i += 1 } else { j += 1 }
+        }
+        before = step
+    }
+    assert i == a.query_to && j == a.target_to && same == a.same && a.steps.len() == a.columns
+    sum
+}
+
+test "the path is worth its score, whatever the block size" (seed: u64, mut random: std.Tape) {
+    let kinds: [u8] = if random.pick(2) == 0 { b"ACGT" } else { b"WCHKRAL" }
+    let scoring: gyrase.align.Scoring = if kinds.len() == 4 { DNA } else { .Blosum62 }
+    let query = letters(mut random, 90, kinds)
+    let target = if random.pick(4) == 0 { letters(mut random, 90, kinds) } else { relative(query, mut random, kinds) }
+    for mode in [gyrase.align.Mode.Global, gyrase.align.Mode.Local] {
+        let o = gyrase.align.Options { mode: mode, scoring: scoring, open: random.pick(12).to_i32(), extend: random.pick(4).to_i32() + 1 }
+        let whole = gyrase.align.align(query, target, o)?
+        assert worth(query, target, whole, o) == whole.score
+        if mode == .Global { assert whole.query_from == 0 && whole.query_to == query.len() && whole.target_from == 0 && whole.target_to == target.len() }
+        for block in [0u64, 100, 1000] {
+            let parts = gyrase.align.align_in(query, target, o, block)?
+            assert parts.score == whole.score && parts.cigar == whole.cigar
+            assert parts.query_from == whole.query_from && parts.target_from == whole.target_from
+            assert parts.query_to == whole.query_to && parts.target_to == whole.target_to
+        }
+    }
+}
+
+test "a gap that crosses many blocks is opened once" {
+    let query: Vec<u8> = b"WWWWWWWW".to_vec()
+    for _ in 0..200u64 { query.push('A') }
+    for _ in 0..36u64 { query.push('H') }
+    let target = b"WWWWWWWWHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH"
+    let o = gyrase.align.Options { mode: .Global, scoring: .Blosum62, open: 11, extend: 1 }
+    let a = gyrase.align.align_in(query, target, o, 0)?
+    assert a.cigar == "8=200I36=" && a.gaps() == 1
+    assert a.score == 88 + 288 - 211
+}
+
+test "gaps next to each other count as two" {
+    let o = gyrase.align.Options { mode: .Global, scoring: DNA, open: 0, extend: 1 }
+    let a = gyrase.align.align(b"AAAACAAAA", b"AAAAGAAAA", o)?
+    assert a.gaps() == 2 && a.columns == 10 && a.score == 14
+}
+
+test "drawing puts gaps, matches and likely changes in their places" {
+    let q = b"MKTAYIAKQRW"
+    let t = b"MKTAYVKQRW"
+    let a = gyrase.align.align(q, t, gyrase.align.Options { mode: .Global, scoring: .Blosum62, open: 2, extend: 1 })?
+    let out = std.bytes.Bytes.new()
+    gyrase.view.draw(q, t, a, true, mut out)
+    assert std.text.from_utf8_lossy(out) == "      1 MKTAYIAKQRW 11\n        |||||+ ||||\n      1 MKTAYV-KQRW 10\n\n"
+}

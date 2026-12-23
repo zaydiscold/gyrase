@@ -1,0 +1,141 @@
+/// The `search` command: one table line for each hit, with or without its alignment.
+namespace gyrase.search_command
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "The N best targets of each query, 0 for all", default: "10")
+    top: u64,
+    @cli.Command(short: "e", help: "Of those, only hits that chance gives at most this often, 0 for no limit", default: "0")
+    evalue: f64,
+    @cli.Command(short: "a", help: "Add identity, positions and the alignment as a CIGAR")
+    align: bool,
+    @cli.Command(short: "b", help: "The twelve columns of BLAST's -outfmt 6")
+    blast: bool,
+    @cli.Command(help: "Draw every alignment instead of printing a table")
+    view: bool,
+    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
+    threads: u64,
+    @cli.Command(help: "Use the graphics processor however little there is to do")
+    gpu: bool,
+    @cli.Command(help: "Leave the graphics processor alone")
+    cpu: bool,
+    @cli.Command(short: "v", help: "Say on standard error what was done and how long it took")
+    verbose: bool,
+    @cli.Command(positional: true, help: "Protein FASTA; every sequence is a query")
+    query: str,
+    @cli.Command(positional: true, help: "Protein FASTA to search")
+    library: str,
+}
+
+@derive(Copy, Eq)
+enum Form { Scores, Aligned, Blast, View }
+
+const SCORES: str = "query\ttarget\tscore\tbits\tevalue"
+
+pub fn run(a: Args, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gyrase.gpu.Metal }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.gpu.Unusable, gyrase.align.TooBig, gyrase.command.Refused } {
+    if a.gpu && a.cpu { fail gyrase.command.Refused { why: "--gpu and --cpu exclude each other" } }
+    if !(a.evalue >= 0.0) { fail gyrase.command.Refused { why: "--evalue must be 0 or more" } }
+    if a.view && a.blast || a.view && a.align || a.blast && a.align { fail gyrase.command.Refused { why: "choose one of --align, --blast and --view" } }
+    let form: Form = if a.view { .View } else if a.blast { .Blast } else if a.align { .Aligned } else { .Scores }
+    let threads = gyrase.command.threads(a.threads)
+    let input = gyrase.stream.Input.open(a.query)?
+    defer input.close()
+    let queries = gyrase.stream.Reader.new(input, a.query)?
+    let q = gyrase.fastx.Record.new()
+    if form == .Scores { out.push_str("$SCORES\n") }
+    if form == .Aligned { out.push_str("$SCORES\tidentity(%)\tcolumns\tq_start\tq_end\tt_start\tt_end\tcigar\n") }
+    let clock = std.time.Timer.start()
+    let library = gyrase.search.load(a.library, threads)?
+    library.arrange()
+    if a.verbose { std.sys.Stdio.eprintln("read ${library.len()} sequences, ${library.letters} letters, in ${seconds(clock)} s") }
+    let team = gyrase.gpu.Team.new(library, if a.cpu { .Processor } else if a.gpu { .Both } else { .Fastest }, threads)
+    while queries.next(input, mut q)? {
+        clock = std.time.Timer.start()
+        let before = team.cells()
+        let least = if a.evalue > 0.0 { gyrase.statistics.least_score(a.evalue, q.seq.len(), team.library.longest(), team.library.letters) } else { 0 }
+        let hits = team.search(q.seq, a.top, least)?
+        if a.verbose {
+            let all = q.seq.len() * team.library.letters
+            std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")
+        }
+        if !report(q, team.library, hits, form, a.evalue, threads, mut out)? { return }
+    }
+}
+
+fn seconds(clock: std.time.Timer) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed(clock.elapsed_ns().to_f64() / 1.0e9, 3) }
+
+/// Hits whose alignments are worked out together.
+const GROUP: u64 = 256
+
+/// Writes one query's hits. False when the reader has gone away.
+fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.search.Hit], form: Form, most: f64, threads: u64, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.align.TooBig } {
+    let from = 0u64
+    while from < hits.len() {
+        let some = hits[from..std.num.min(from + GROUP, hits.len())]
+        from += some.len()
+        let ways: Vec<Option<gyrase.align.Alignment>> = []
+        if form != .Scores {
+            ways = std.tasks.par_map_dynamic(some, 1) { hit =>
+                try { .Some(gyrase.align.align(q.seq, library.residues(hit.entry), gyrase.align.PROTEIN)?) } catch { gyrase.align.TooBig { .. } => .None }
+            }
+        }
+        for k in 0..some.len() {
+            let hit = some[k]
+            let chance = gyrase.statistics.expected(hit.score, q.seq.len(), library.letters_of(hit.entry), library.letters)
+            if most > 0.0 && chance > most { continue }
+            let id = library.id(hit.entry)
+            if form == .Scores { scores(q.id(), id, hit.score, chance, mut out); out.push_byte('\n') }
+            else if ways[k] is .Some(w) {
+                match form {
+                    .Blast => blast(q.id(), id, w, chance, mut out),
+                    .View => {
+                        out.push_str("${std.text.from_utf8_lossy(q.id())} and ${std.text.from_utf8_lossy(id)}\n")
+                        out.push_str("score ${hit.score}, ${std.text.fmt_f64_fixed(gyrase.statistics.bits(hit.score), 1)} bits, E-value ${std.text.fmt_f64_sci(chance, 2)}, ${w.same} of ${w.columns} columns identical (${gyrase.command.percent(w.same, w.columns)}%)\n\n")
+                        gyrase.view.draw(q.seq, library.residues(hit.entry), w, true, mut out)
+                    },
+                    _ => {
+                        scores(q.id(), id, hit.score, chance, mut out)
+                        out.push_str("\t${gyrase.command.percent(w.same, w.columns)}\t${w.columns}\t${std.num.min(w.query_from + 1, w.query_to)}\t${w.query_to}\t${std.num.min(w.target_from + 1, w.target_to)}\t${w.target_to}\t${if w.cigar == "" { "*" } else { w.cigar }}\n")
+                    },
+                }
+            } else { fail gyrase.align.TooBig { cells: q.seq.len() * library.letters_of(hit.entry) } }
+            if !gyrase.command.flush(mut out)? { return false }
+        }
+    }
+    true
+}
+
+fn scores(query: [u8], target: [u8], score: i32, chance: f64, mut out: std.bytes.Bytes) {
+    out.push_bytes(query)
+    out.push_byte('\t')
+    out.push_bytes(target)
+    out.push_str("\t$score\t${std.text.fmt_f64_fixed(gyrase.statistics.bits(score), 1)}\t${chance_text(chance)}")
+}
+
+/// As many digits as BLAST prints.
+fn chance_text(e: f64) -> str {
+    if e < 1.0e-180 { "0.0" }
+    else if e < 0.0009 { std.text.fmt_f64_sci(e, 2) }
+    else if e < 0.1 { std.text.fmt_f64_fixed(e, 3) }
+    else if e < 1.0 { std.text.fmt_f64_fixed(e, 2) }
+    else if e < 10.0 { std.text.fmt_f64_fixed(e, 1) }
+    else { std.text.fmt_f64_fixed(e, 0) }
+}
+
+/// query, target, identity, columns, mismatches, gaps, start and end in both, E-value, bits.
+fn blast(query: [u8], target: [u8], w: gyrase.align.Alignment, chance: f64, mut out: std.bytes.Bytes) {
+    let different = 0u64
+    for step in w.steps { if step == 'X' { different += 1 } }
+    let bits = gyrase.statistics.bits(w.score)
+    out.push_bytes(query)
+    out.push_byte('\t')
+    out.push_bytes(target)
+    out.push_byte('\t')
+    out.push_str(std.text.fmt_f64_fixed(if w.columns == 0 { 0.0 } else { w.same.to_f64() * 100.0 / w.columns.to_f64() }, 3))
+    out.push_str("\t${w.columns}\t$different\t${w.gaps()}\t${std.num.min(w.query_from + 1, w.query_to)}\t${w.query_to}\t${std.num.min(w.target_from + 1, w.target_to)}\t${w.target_to}\t")
+    out.push_str("${chance_text(chance)}\t${std.text.fmt_f64_fixed(bits, if bits > 99.9 { 0 } else { 1 })}\n")
+}

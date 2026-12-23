@@ -1,0 +1,57 @@
+/// How likely chance alone gives a score, by the formulas and constants of NCBI BLAST for BLOSUM62 with gaps
+/// that cost 11 + length.
+namespace gyrase.statistics
+
+const LAMBDA: f64 = 0.267
+const K: f64 = 0.041
+
+/// The score in bits, comparable between scoring systems.
+pub fn bits(score: i32) -> f64 { (LAMBDA * score.to_f64() - std.f64.ln(K)) / std.f64.ln(2.0) }
+
+// An alignment of score y spans about A * y + B letters of each sequence, give or take the square root of
+// ALPHA * y + BETA, and the two spans vary together by SIGMA * y + TAU. NCBI's table gives the slopes with and
+// without gaps; the offsets follow from both and from the 12 that a gap of one letter costs.
+const A: f64 = 1.9
+const B: f64 = -26.6016             // 2 * 12 * (0.7916 - 1.9)
+const ALPHA: f64 = 42.6028
+const BETA: f64 = -903.31536        // 2 * 12 * (4.96466 - 42.6028)
+const SIGMA: f64 = 43.6362
+const TAU: f64 = -928.11696         // 2 * 12 * (4.96466 - 43.6362)
+
+/// The expected room for an alignment to start in a sequence, and the chance that there is any.
+@derive(Copy)
+struct Room { mean: f64, chance: f64 }
+
+fn room(score: f64, letters: f64) -> Room {
+    let left = letters - (A * score + B)
+    let spread = std.f64.sqrt(std.num.max(2.0 * ALPHA / LAMBDA, ALPHA * score + BETA))
+    let x = left / spread
+    let chance = std.f64.erfc(0.0 - x / std.f64.sqrt(2.0)) / 2.0
+    Room { mean: left * chance + spread * 0.3989422804014327 * std.f64.exp(-0.5 * x * x), chance }
+}
+
+/// How many hits this good chance alone would give when a query of `query` letters is compared with a library of
+/// `library` letters, in which this target has `target`. The finite-size correction of Park and others (2012),
+/// as BLAST uses it.
+pub fn expected(score: i32, query: u64, target: u64, library: u64) -> f64 {
+    if target == 0 || query == 0 { return 0.0 }
+    let y = score.to_f64()
+    let q = room(y, query.to_f64())
+    let t = room(y, target.to_f64())
+    let area = q.mean * t.mean + std.num.max(2.0 * SIGMA / LAMBDA, SIGMA * y + TAU) * q.chance * t.chance
+    std.num.max(area, 0.0) * K * std.f64.exp(0.0 - LAMBDA * y) * library.to_f64() / target.to_f64()
+}
+
+/// A score that no hit with an E-value of `most` or less can be below, whatever its target's length.
+pub fn least_score(most: f64, query: u64, longest: u64, library: u64) -> i32 {
+    if query == 0 || longest == 0 { return 0 }
+    let score = 0i32
+    loop {
+        // No residue scores more than 11, so a target has at least this many. Between the shortest and the
+        // longest target the value dips below both ends by less than the factor of 4.
+        let shortest = std.num.min(longest, std.num.max(1, (score.to_u64() + 10) / 11))
+        let low = std.num.min(expected(score, query, shortest, library), expected(score, query, longest, library))
+        if low <= most * 4.0 { return score }
+        score += 1
+    }
+}

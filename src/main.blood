@@ -55,26 +55,6 @@ pub struct ProteinArgs {
 }
 
 @derive(cli.Command)
-pub struct SearchArgs {
-    @cli.Command(short: "n", help: "Print the N best targets of each query, 0 for all", default: "10")
-    top: u64,
-    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
-    threads: u64,
-    @cli.Command(short: "e", help: "Leave out hits that chance alone would give more often than this, 0 for no limit", default: "0")
-    evalue: f64,
-    @cli.Command(help: "Use the graphics processor however little there is to do")
-    gpu: bool,
-    @cli.Command(help: "Leave the graphics processor alone")
-    cpu: bool,
-    @cli.Command(short: "v", help: "Say on standard error what was done and how long it took")
-    verbose: bool,
-    @cli.Command(positional: true, help: "Protein FASTA; every sequence is a query")
-    query: str,
-    @cli.Command(positional: true, help: "Protein FASTA to search")
-    library: str,
-}
-
-@derive(cli.Command)
 pub struct PruneArgs {
     @cli.Command(short: "r", help: "Share of the other sequences that must agree on a position, 0 to 1", default: "0.75")
     residue: f64,
@@ -103,7 +83,7 @@ pub enum Command {
     @cli.Command(help: "Align a query to targets")
     Align { args: AlignArgs },
     @cli.Command(help: "Find the most similar proteins in a library, exactly")
-    Search { args: SearchArgs },
+    Search { args: gyrase.search_command.Args },
     @cli.Command(help: "Align every sequence of a file with every other")
     AllPairs { args: gyrase.pairs.Args },
     @cli.Command(help: "Mass, pI, charge, hydropathy and absorbance of proteins")
@@ -125,7 +105,7 @@ fn run(c: Command, mut out: std.bytes.Bytes)
         .Translate { args: a } => translate(a, mut out)?,
         .Kmers { args: a } => kmers(a, mut out)?,
         .Align { args: a } => align(a, mut out)?,
-        .Search { args: a } => search(a, mut out)?,
+        .Search { args: a } => gyrase.search_command.run(a, mut out)?,
         .AllPairs { args: a } => gyrase.pairs.run(a, mut out)?,
         .Protein { args: a } => protein(a, mut out)?,
         .Antibody { args: a } => gyrase.antibody.run(a, mut out)?,
@@ -304,36 +284,6 @@ fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
     }
 }
 
-fn search(a: SearchArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gyrase.gpu.Metal }
-    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.gpu.Unusable } {
-    let threads = gyrase.command.threads(a.threads)
-    let qin = gyrase.stream.Input.open(a.query)?
-    defer qin.close()
-    let queries = gyrase.stream.Reader.new(qin, a.query)?
-    let q = gyrase.fastx.Record.new()
-    out.push_str("query\ttarget\tscore\tbits\tevalue\n")
-    let clock = std.time.Timer.start()
-    let library = gyrase.search.load(a.library, threads)?
-    library.arrange()
-    if a.verbose { std.sys.Stdio.eprintln("read ${library.len()} sequences, ${library.letters} letters, in ${seconds(clock)} s") }
-    let letters = library.letters
-    let team = gyrase.gpu.Team.new(library, if a.cpu { .Processor } else if a.gpu { .Both } else { .Fastest }, threads)
-    while queries.next(qin, mut q)? {
-        clock = std.time.Timer.start()
-        let before = team.cells()
-        let least = if a.evalue > 0.0 { gyrase.search.least_score(a.evalue, q.seq.len(), letters) } else { 0 }
-        let hits = team.search(q.seq, a.top, least)?
-        if a.verbose {
-            let all = q.seq.len() * letters
-            std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")
-        }
-        if !report(q, team.library, hits, mut out)? { return }
-    }
-}
-
-fn seconds(clock: std.time.Timer) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed(clock.elapsed_ns().to_f64() / 1.0e9, 3) }
-
 fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
@@ -352,28 +302,6 @@ fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
     if kept.rows.is_empty() && aligned.len() > 0 {
         std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: no sequence reached ${a.sequence}% at an overlap of ${a.residue}")
     }
-}
-
-/// Writes one query's hits. False when the reader has gone away.
-fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.search.Hit], mut out: std.bytes.Bytes) -> bool
-    needs { std.sys.Stdio }
-    fails { std.sys.IoError } {
-    let last = -1i32
-    let tail = ""
-    for hit in hits {
-        if hit.score != last {
-            let bits = std.text.fmt_f64_fixed(gyrase.search.bits(hit.score), 3)
-            let chance = std.text.fmt_f64_sci(gyrase.search.expected(hit.score, q.seq.len(), library.letters), 6)
-            tail = "\t${hit.score}\t$bits\t$chance\n"
-            last = hit.score
-        }
-        out.push_bytes(q.id())
-        out.push_byte('\t')
-        out.push_bytes(library.id(hit.entry))
-        out.push_str(tail)
-        if !gyrase.command.flush(mut out)? { return false }
-    }
-    true
 }
 
 fn complain(text: str) -> u8 needs { std.sys.Stdio } {

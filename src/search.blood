@@ -63,7 +63,18 @@ pub fn Library.codes(l: Library, entry: u64) -> [u8] {
     l.parts[e.part].codes.view_of()[e.at..e.at + e.letters]
 }
 
-/// The same, padded to whole words.
+/// The residues of an entry as letters. Those the matrix lacks come back as X.
+pub fn Library.residues(l: Library, entry: u64) -> Vec<u8> {
+    let codes = l.codes(entry)
+    let out = Vec.with_capacity<u8>(codes.len())
+    for c in codes { out.push(gyrase.align.ALPHABET[c.to_u64()]) }
+    out
+}
+
+/// Letters in the longest entry, once arranged.
+pub fn Library.longest(l: Library) -> u64 { if l.order.is_empty() { 0 } else { l.letters_of(l.order[0]) } }
+
+/// The codes of an entry, padded to whole words.
 pub fn Library.whole_words(l: Library, entry: u64) -> [u8] {
     let e = l.entries[entry]
     l.parts[e.part].codes.view_of()[e.at..e.at + (e.letters + 3) / 4 * 4]
@@ -555,7 +566,7 @@ pub fn Hunt.window(h: Hunt, l: Library) -> Option<(u64, u64)> {
         sum += MOST[(h.rows[to - 1] & 31).to_u64()].to_f64()
         while from + 1 < to {
             // What one target in fifty reaches in so many rows by chance.
-            let chance = std.f64.ln(K * (to - from).to_f64() * mean * 50.0) / LAMBDA
+            let chance = std.f64.ln(0.041 * (to - from).to_f64() * mean * 50.0) / 0.267
             let less = sum - MOST[(h.rows[from] & 31).to_u64()].to_f64()
             if less < spare + chance { break }
             sum = less
@@ -659,26 +670,4 @@ fn best_of(move hits: Vec<Hit>, top: u64) -> Vec<Hit> {
     let kept = Vec.with_capacity<Hit>(seen)
     for hit in hits { if hit.score.to_u64() >= floor { kept.push(hit) } }
     kept
-}
-
-const LAMBDA: f64 = 0.267
-const K: f64 = 0.041
-
-/// The score in bits, comparable between scoring systems.
-pub fn bits(score: i32) -> f64 { (LAMBDA * score.to_f64() - std.f64.ln(K)) / std.f64.ln(2.0) }
-
-/// How many hits this good chance alone would give. BLAST first shortens both lengths a little, so
-/// its values are somewhat smaller.
-pub fn expected(score: i32, query: u64, letters: u64) -> f64 {
-    K * query.to_f64() * letters.to_f64() * std.f64.exp(0.0 - LAMBDA * score.to_f64())
-}
-
-/// The lowest score that chance gives at most `most` times. The inverse of [[expected]].
-pub fn least_score(most: f64, query: u64, letters: u64) -> i32 {
-    if query == 0 || letters == 0 { return 0 }
-    let score = 0i32
-    let near = std.f64.ln(K * query.to_f64() * letters.to_f64() / most) / LAMBDA - 2.0
-    if near > 0.0 { score = near.to_i32() }
-    while expected(score, query, letters) > most { score += 1 }
-    score
 }

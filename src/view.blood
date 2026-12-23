@@ -1,0 +1,45 @@
+/// Draws an alignment for people: the two sequences above each other, with a line between them.
+namespace gyrase.view
+
+/// Columns on one line.
+const WIDTH: u64 = 60
+
+fn place(n: u64, mut out: std.bytes.Bytes) {
+    let text = "$n"
+    for _ in text.len()..7u64 { out.push_byte(' ') }
+    out.push_str(text)
+    out.push_byte(' ')
+}
+
+/// `|` joins letters that are the same, `+` a pair of residues that often replace each other.
+pub fn draw(query: [u8], target: [u8], a: gyrase.align.Alignment, protein: bool, mut out: std.bytes.Bytes) {
+    let table = gyrase.align.class_table()
+    let i = a.query_from
+    let j = a.target_from
+    let from = 0u64
+    while from < a.steps.len() {
+        let to = std.num.min(from + WIDTH, a.steps.len())
+        let top = std.bytes.Bytes.new()
+        let middle = std.bytes.Bytes.new()
+        let bottom = std.bytes.Bytes.new()
+        let i0 = i
+        let j0 = j
+        for step in a.steps.slice(from, to) {
+            let kind: u8 = ' '
+            if step == '=' { kind = '|' }
+            else if step == 'X' && protein && gyrase.align.BLOSUM62[table[query[i].to_u64()].to_u64() * 24 + table[target[j].to_u64()].to_u64()] > 0 { kind = '+' }
+            middle.push_byte(kind)
+            if step == 'D' { top.push_byte('-') } else { top.push_byte(query[i]); i += 1 }
+            if step == 'I' { bottom.push_byte('-') } else { bottom.push_byte(target[j]); j += 1 }
+        }
+        place(std.num.min(i0 + 1, i), mut out)
+        out.push_bytes(top)
+        out.push_str(" $i\n        ")
+        out.push_bytes(middle)
+        out.push_byte('\n')
+        place(std.num.min(j0 + 1, j), mut out)
+        out.push_bytes(bottom)
+        out.push_str(" $j\n\n")
+        from = to
+    }
+}
