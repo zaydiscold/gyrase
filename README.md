@@ -135,7 +135,7 @@ Fast and wrong is easy. Every command is compared with the tool people trust, or
 | trimmed columns | trimAl, ClipKIT | 840 of 840, 160 of 160 |
 | translation, reverse complement, statistics | Biopython, seqkit | every one |
 
-The scripts are in [tools](tools) and need nothing but Python. If you find a file that gyrase gets wrong, [open an issue](https://github.com/zaydiscold/gyrase/issues) with it. Those are the best kind.
+The scripts are in [tools](tools) and run on Python with [these packages](tools/requirements.txt). If you find a file that gyrase gets wrong, [open an issue](https://github.com/zaydiscold/gyrase/issues) with it. Those are the best kind.
 
 ## What it does not do
 

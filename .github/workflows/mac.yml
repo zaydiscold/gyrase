@@ -17,7 +17,7 @@ jobs:
       - run: tools/install_blood.sh macos-arm64 "$RUNNER_TEMP/tools"
       - run: |
           curl -fsSL https://github.com/shenwei356/seqkit/releases/download/v2.14.0/seqkit_darwin_arm64.tar.gz | tar -xz -C "$RUNNER_TEMP/tools"
-          python -m pip install -q -r tools/requirements.txt
+          python -m pip install -q --build-constraint tools/build-constraints.txt -r tools/requirements.txt
       # A virtual graphics processor compiles every kernel from nothing, which takes longer than the usual 30 seconds.
       - run: blood test --timeout=300
       - run: blood build gyrase.main --release -o bin/gyrase

@@ -28,7 +28,7 @@ jobs:
       - name: Install the tools to compare with
         run: |
           curl -fsSL "https://github.com/shenwei356/seqkit/releases/download/v$SEQKIT/seqkit_${{ matrix.seqkit }}.tar.gz" | tar -xz -C "$RUNNER_TEMP/tools"
-          python -m pip install -q -r tools/requirements.txt
+          python -m pip install -q --build-constraint tools/build-constraints.txt -r tools/requirements.txt
       - run: blood lint
       - run: blood test --timeout=300
       - run: blood build gyrase.main --release -o bin/gyrase
