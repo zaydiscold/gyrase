@@ -58,23 +58,30 @@ struct State { h: simd<i8, 16>, gap: simd<i8, 16> }
 @derive(Copy)
 struct Wide { h: simd<i16, 8>, gap: simd<i16, 8> }
 
+/// Swaps the upper `size` of every 2 * `size` bytes of `v[i]` with the lower ones of `v[i + size]`.
+@inline
+fn swap(mut v: [simd<u8, 16>; 16], i: u64, size: u64, high: simd<u8, 16>) {
+    let a = v[i]
+    let b = v[i + size]
+    let low = high ^ std.simd.u8x16.splat(255)
+    // Rotating both ways costs nothing extra: the mask drops what wraps around.
+    v[i] = (a & low) | (std.simd.u8x16.alignr(b, b, (16 - size).to_u32()) & high)
+    v[i + size] = (std.simd.u8x16.alignr(a, a, size.to_u32()) & low) | (b & high)
+}
+
 /// Sixteen letters of each of sixteen targets, turned so that each vector holds one position of all of them.
-/// Four rounds swap blocks of 8, 4, 2 and 1 across the diagonal.
+/// Four rounds swap blocks of 8, 4, 2 and 1 across the diagonal. Each size is spelled out, because a rotation by a
+/// number known beforehand is one instruction and any other goes through memory.
 @inline
 fn turn(mut v: [simd<u8, 16>; 16]) {
-    for size in [8u64, 4, 2, 1] {
-        let upper: [u8; 16] = [0; 16]
-        for i in 0..16u64 { if i & size != 0 { upper[i] = 255 } }
-        let high = std.simd.u8x16.load(upper, 0)
-        for i in 0..16u64 {
-            if i & size != 0 { continue }
-            let a = v[i]
-            let b = v[i + size]
-            // Rotating both ways costs nothing extra: the mask drops what wraps around.
-            v[i] = (a & (high ^ std.simd.u8x16.splat(255))) | (std.simd.u8x16.alignr(b, b, (16 - size).to_u32()) & high)
-            v[i + size] = (std.simd.u8x16.alignr(a, a, size.to_u32()) & (high ^ std.simd.u8x16.splat(255))) | (b & high)
-        }
-    }
+    let eights = std.simd.u8x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255])
+    let fours = std.simd.u8x16.from_array([0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255])
+    let twos = std.simd.u8x16.from_array([0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255])
+    let ones = std.simd.u8x16.from_array([0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255])
+    for i in 0..8u64 { swap(mut v, i, 8, eights) }
+    for i in 0..4u64 { swap(mut v, i, 4, fours); swap(mut v, i + 8, 4, fours) }
+    for i in 0..4u64 { swap(mut v, i * 4, 2, twos); swap(mut v, i * 4 + 1, 2, twos) }
+    for i in 0..8u64 { swap(mut v, i * 2, 1, ones) }
 }
 
 /// Lays up to sixteen targets side by side: letter `j` of lane `k` is `packed[16 * j + k]`. They run from the
@@ -96,28 +103,41 @@ fn Library.interleave(l: Library, targets: [Target], mut packed: Vec<u8>) {
     packed.truncate((longest + 3) / 4 * 64)
 }
 
-/// BLOSUM62 as byte tables: row `a` holds the score of `a` against each class of residue.
-fn rows() -> Vec<Row> {
-    let out: Vec<Row> = []
-    for a in 0..24u64 {
-        let line: [u8; 32] = [252; 32]
-        for b in 0..24u64 { line[b] = ((gyrase.align.BLOSUM62[a * 24 + b] + 256) % 256).to_u8() }
-        out.push(Row { lo: std.simd.u8x16.load(line, 0), hi: std.simd.u8x16.load(line, 16) })
-    }
-    out
+/// The rows of a query, and the lines of BLOSUM62 that they need as byte tables.
+struct Query {
+    rows: Vec<u8>,      // row by row, the residue
+    used: Vec<u8>,      // the residues that occur
+    lines: Vec<Row>,    // for each of those, its score against each class of residue
+    line: Vec<u8>,      // row by row, the number of its line
 }
 
-/// The scores of the residues in `used` against `n` rows of sixteen target letters.
+fn Query.new(rows: [u8]) -> Query {
+    let number: [u8; 32] = [255; 32]
+    let q = Query { rows: rows.to_vec(), used: [], lines: [], line: Vec.with_capacity<u8>(rows.len()) }
+    for r in rows {
+        let a = (r & 31).to_u64()
+        if number[a] == 255 {
+            number[a] = q.used.len().to_u8()
+            q.used.push(r)
+            let line: [u8; 32] = [252; 32]
+            for b in 0..24u64 { line[b] = ((gyrase.align.BLOSUM62[a * 24 + b] + 256) % 256).to_u8() }
+            q.lines.push(Row { lo: std.simd.u8x16.load(line, 0), hi: std.simd.u8x16.load(line, 16) })
+        }
+        q.line.push(number[a])
+    }
+    q
+}
+
+/// The scores of each line against `n` rows of sixteen target letters.
 @inline
-fn profile(table: [Row], used: [u8], block: [u8], n: u64, mut dst: [u8]) {
+fn profile(lines: [Row], block: [u8], n: u64, mut dst: [u8]) {
     for k in 0..n {
         let low = std.simd.u8x16.load(block, k * 16)
         let high = std.simd.u8x16.wrapping_sub(low, std.simd.u8x16.splat(16))
-        for r in used {
-            let a = r.to_u64()
-            let lo = std.simd.u8x16.swizzle(table[a].lo, low)
-            let hi = std.simd.u8x16.swizzle(table[a].hi, high)
-            std.simd.u8x16.store(lo | hi, mut dst, (a * n + k) * 16)
+        let at = k * 16
+        for line in lines {
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(line.lo, low) | std.simd.u8x16.swizzle(line.hi, high), mut dst, at)
+            at += n * 16
         }
     }
 }
@@ -138,15 +158,15 @@ fn cell(diag: simd<i8, 16>, pair: simd<i8, 16>, mut across: simd<i8, 16>,
 }
 
 /// The best score of each lane, less 128. 127 means 255 or more.
-fn sweep(query: [u8], used: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
+fn sweep(query: Query, packed: [u8]) -> [i8; 16] {
     let zero = std.simd.i8x16.splat(-128)
     let best = zero
     let other = zero   // two running bests, because one would make every cell wait for the last
-    let state = Vec.with_capacity<State>(query.len())
-    for _ in 0..query.len() { state.push(State { h: zero, gap: zero }) }
+    let state = Vec.with_capacity<State>(query.line.len())
+    for _ in 0..query.line.len() { state.push(State { h: zero, gap: zero }) }
     let scores: [u8; 1536] = [0; 1536]
     for block in 0..(packed.len() / 64) {
-        profile(table, used, packed[block * 64..block * 64 + 64], 4, mut scores)
+        profile(query.lines, packed[block * 64..block * 64 + 64], 4, mut scores)
         let v0 = zero
         let v1 = zero
         let v2 = zero
@@ -155,8 +175,8 @@ fn sweep(query: [u8], used: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
         let d1 = zero
         let d2 = zero
         let d3 = zero
-        for i in 0..query.len() {
-            let a = query[i].to_u64() * 64
+        for i in 0..query.line.len() {
+            let a = query.line[i].to_u64() * 64
             let old = state[i]
             let g = old.gap
             let h0 = cell(d0, std.simd.i8x16.load(scores, a), mut g, mut v0, mut best)
@@ -227,21 +247,21 @@ fn eight(mut s: Eight, old: State, scores: [u8], at: u64) -> State {
 
 /// No less than the best score of each lane of two batches of the same length, less 128. 127 means that it does
 /// not tell. Two at once, because in one alone every row would wait for the row before.
-fn rough_sweep(query: [u8], used: [u8], left: [u8], right: [u8], table: [Row]) -> [[i8; 16]; 2] {
+fn rough_sweep(query: Query, left: [u8], right: [u8]) -> [[i8; 16]; 2] {
     let zero = std.simd.i8x16.splat(-128)
-    let state = Vec.with_capacity<State>(query.len() * 2)
-    for _ in 0..query.len() * 2 { state.push(State { h: zero, gap: zero }) }
+    let state = Vec.with_capacity<State>(query.line.len() * 2)
+    for _ in 0..query.line.len() * 2 { state.push(State { h: zero, gap: zero }) }
     let a = Eight.new(zero)
     let b = Eight.new(zero)
     let first: [u8; 3072] = [0; 3072]
     let second: [u8; 3072] = [0; 3072]
     for block in 0..left.len() / 128 {
-        profile(table, used, left[block * 128..block * 128 + 128], 8, mut first)
-        profile(table, used, right[block * 128..block * 128 + 128], 8, mut second)
+        profile(query.lines, left[block * 128..block * 128 + 128], 8, mut first)
+        profile(query.lines, right[block * 128..block * 128 + 128], 8, mut second)
         a = Eight.new(a.best)
         b = Eight.new(b.best)
-        for i in 0..query.len() {
-            let at = query[i].to_u64() * 128
+        for i in 0..query.line.len() {
+            let at = query.line[i].to_u64() * 128
             state[2 * i] = eight(mut a, state[2 * i], first, at)
             state[2 * i + 1] = eight(mut b, state[2 * i + 1], second, at)
         }
@@ -250,7 +270,7 @@ fn rough_sweep(query: [u8], used: [u8], left: [u8], right: [u8], table: [Row]) -
 }
 
 /// Lays up to 32 targets side by side in two batches, and pushes no less than the score of each.
-fn Library.rough(l: Library, query: [u8], used: [u8], targets: [Target], mut left: Vec<u8>, mut right: Vec<u8>, table: [Row], mut out: Vec<Hit>) {
+fn Library.rough(l: Library, query: Query, targets: [Target], mut left: Vec<u8>, mut right: Vec<u8>, mut out: Vec<Hit>) {
     let half = std.num.min(16, targets.len())
     let size = (targets[0].letters + 7) / 8 * 128
     l.interleave(targets[0..half], mut left)
@@ -258,7 +278,7 @@ fn Library.rough(l: Library, query: [u8], used: [u8], targets: [Target], mut lef
     right.truncate(0)
     if half < targets.len() { l.interleave(targets[half..targets.len()], mut right) }
     right.resize_u8(size, PAD)
-    let most = rough_sweep(query, used, left, right, table)
+    let most = rough_sweep(query, left, right)
     for k in 0..targets.len() {
         let m = most[k / 16][k % 16]
         out.push(Hit { entry: targets[k].entry, score: if m == 127 { UNKNOWN } else { m.to_i32() + 128 } })
@@ -348,11 +368,11 @@ fn single(query: [u8], packed: [u8], lane: u64, letters: u64) -> i32 {
 
 /// Scores up to sixteen targets that lie side by side in `packed`. `high` skips the narrow pass, for targets
 /// that will most likely pass what it can hold.
-fn score(query: [u8], used: [u8], targets: [Target], packed: [u8], table: [Row], high: bool, mut out: Vec<Hit>) {
+fn score(query: Query, targets: [Target], packed: [u8], high: bool, mut out: Vec<Hit>) {
     let again: Vec<u64> = []
     if high { for k in 0..targets.len() { again.push(k) } }
     else {
-        let small = sweep(query, used, packed, table)
+        let small = sweep(query, packed)
         for k in 0..targets.len() {
             if small[k] == 127 { again.push(k) } else { out.push(Hit { entry: targets[k].entry, score: small[k].to_i32() + 128 }) }
         }
@@ -362,22 +382,13 @@ fn score(query: [u8], used: [u8], targets: [Target], packed: [u8], table: [Row],
         let lanes = again.slice(from, std.num.min(from + 8, again.len()))
         from += 8
         // Lanes run from the longest target to the shortest.
-        let big = sweep16(query, used, packed, lanes, targets[lanes[0]].letters)
+        let big = sweep16(query.rows, query.used, packed, lanes, targets[lanes[0]].letters)
         for i in 0..lanes.len() {
             let t = targets[lanes[i]]
-            let exact = if big[i] == 32767 { single(query, packed, lanes[i], t.letters) } else { big[i].to_i32() + 32768 }
+            let exact = if big[i] == 32767 { single(query.rows, packed, lanes[i], t.letters) } else { big[i].to_i32() + 32768 }
             out.push(Hit { entry: t.entry, score: exact })
         }
     }
-}
-
-/// The residues that occur in some rows of a query.
-fn used_in(rows: [u8]) -> Vec<u8> {
-    let present: [bool; 24] = [false; 24]
-    for r in rows { present[r.to_u64()] = true }
-    let used: Vec<u8> = []
-    for r in 0..24u64 { if present[r] { used.push(r.to_u8()) } }
-    used
 }
 
 /// The targets of a round that nobody has taken yet. The graphics processor takes from the front, where the
@@ -426,9 +437,8 @@ fn Between.take(b: Between, count: u64, side: Side, jobs: [Job]) -> (u64, u64, J
 
 /// Scores targets of a round until none are left in `b`. `query` holds rows of BLOSUM62.
 pub fn Library.share(l: Library, query: [u8], r: Round, b: Between, side: Side, high: bool, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
-    let table = rows()
-    let used: Vec<Vec<u8>> = []
-    for j in r.jobs { used.push(used_in(query[j.from..j.to])) }
+    let queries: Vec<Query> = []
+    for j in r.jobs { queries.push(Query.new(query[j.from..j.to])) }
     let batch = if r.rough { 32u64 } else if high { 8 } else { 16 }
     let found = std.tasks.par_map_dynamic(crew(threads, (r.list.len() + batch - 1) / batch), 1) { _ =>
         let mine: Vec<Hit> = []
@@ -439,11 +449,10 @@ pub fn Library.share(l: Library, query: [u8], r: Round, b: Between, side: Side, 
             if from == to { break }
             let which = 0u64
             while r.jobs[which].last < to { which += 1 }
-            let rows = query[job.from..job.to]
-            if r.rough { l.rough(rows, used[which], r.list[from..to], mut packed, mut other, table, mut mine) }
+            if r.rough { l.rough(queries[which], r.list[from..to], mut packed, mut other, mut mine) }
             else {
                 l.interleave(r.list[from..to], mut packed)
-                score(rows, used[which], r.list[from..to], packed, table, high, mut mine)
+                score(queries[which], r.list[from..to], packed, high, mut mine)
             }
         }
         mine

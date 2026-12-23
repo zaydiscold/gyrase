@@ -98,7 +98,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
 /// The name the command line has for it.
 fn Method.name(m: Method) -> str {
     for name in Method.choices() {
-        if (Method.read([name.clone()]) catch { _ => .None }) == m { return name.clone() }
+        if (Method.read([name.clone()]) catch { cli.ValueError { .. } => .None }) == m { return name.clone() }
     }
     ""
 }

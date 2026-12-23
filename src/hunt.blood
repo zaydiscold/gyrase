@@ -114,9 +114,12 @@ fn Hunt.part(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tas
     let m = h.rows.len()
     let (from, to) = h.window(l)
     let chunks = (h.left.len() + GROUP - 1) / GROUP
+    let most: [u8; 32] = [0; 32]
+    for c in 0..32u64 { most[c] = MOST[c].to_u8() }   // at most 11, so sixteen of them fit a byte
+    let worth = Row { lo: std.simd.u8x16.load(most, 0), hi: std.simd.u8x16.load(most, 16) }
     let cuts = std.tasks.par_map_dynamic(numbers(chunks), 1) { g =>
         let mine = Vec.with_capacity<Cut>(GROUP)
-        for c in h.left[g * GROUP..std.num.min(g * GROUP + GROUP, h.left.len())] { mine.push(l.cut(c, h.floor, m, to - from)) }
+        for c in h.left[g * GROUP..std.num.min(g * GROUP + GROUP, h.left.len())] { mine.push(l.cut(c, h.floor, m, to - from, worth)) }
         mine
     }
     let short: Vec<Candidate> = []
@@ -142,7 +145,7 @@ fn Hunt.part(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tas
 }
 
 /// The first letters of a target that decide more cheaply than `window` rows of the query would.
-fn Library.cut(l: Library, c: Candidate, floor: i32, rows: u64, window: u64) -> Cut {
+fn Library.cut(l: Library, c: Candidate, floor: i32, rows: u64, window: u64, worth: Row) -> Cut {
     let spare = c.most - floor + chance(rows, c.letters).to_i32()
     let limit = std.num.min(c.letters, c.letters * window / rows) / 16 * 15
     // Letters earn 5 to 6 on average, so this one would not get there.
@@ -150,6 +153,15 @@ fn Library.cut(l: Library, c: Candidate, floor: i32, rows: u64, window: u64) -> 
     let codes = l.codes(c.entry)
     let gone = 0i32
     let at = 0u64
+    // Sixteen letters at a time up to the ones that decide.
+    while at + 16 <= limit {
+        let v = std.simd.u8x16.load(codes, at)
+        let high = std.simd.u8x16.wrapping_sub(v, std.simd.u8x16.splat(16))
+        let some = std.simd.u8x16.reduce_add(std.simd.u8x16.swizzle(worth.lo, v) | std.simd.u8x16.swizzle(worth.hi, high)).to_i32()
+        if gone + some > spare { break }
+        gone += some
+        at += 16
+    }
     while at < limit {
         for k in at..std.num.min(at + 4, codes.len()) { gone += MOST[(codes[k] & 31).to_u64()] }
         at += 4
@@ -253,7 +265,7 @@ fn half_bytes(codes: [u8], at: u64, low: simd<u8, 16>, high: simd<u8, 16>, low16
 /// How many places of each entry begin a word of five residues, by group, that the query has too. It may count
 /// a few more at the end of an entry, never fewer.
 fn Library.shared_words(l: Library, query: [u8], threads: u64) -> Vec<u16> needs { std.tasks.Tasks } {
-    let words: Vec<u64> = Vec.filled(16384, 0)
+    let words: [u64; 16384] = [0; 16384]
     if query.len() >= WORD {
         for j in 0..=query.len() - WORD {
             let code = 0u64
@@ -285,10 +297,12 @@ fn Library.shared_words(l: Library, query: [u8], threads: u64) -> Vec<u16> needs
             let n = 0u64
             for b in 0..(codes.len() + 7) / 8 {
                 let x = std.bytes.load_u64_le(halves, b * 4)
+                let here = 0u64
                 for k in 0..8u32 {
                     let c = (x >> (4 * k)) & WORD_BITS
-                    n += (words[c >> 6] >> (c & 63).to_u32()) & 1
+                    here += (words[c >> 6] >> (c & 63).to_u32()) & 1
                 }
+                n += here
             }
             mine.push(std.num.min(n, 65535).to_u16())
         }
