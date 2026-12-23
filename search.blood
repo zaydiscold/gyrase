@@ -1,0 +1,296 @@
+/// Exact protein search: the best local alignment score of a query against every sequence of a
+/// library, with BLOSUM62 and gaps that cost 11 + length. Nothing is skipped or estimated.
+///
+/// Sixteen targets are scored at once with one byte per cell, by the method of Rognes (2011). The
+/// few that pass 254 are scored again eight at a time in 16 bits, and past 65,534 one at a time.
+namespace gyrase.search
+
+/// Letters one target may have, so that the highest possible score fits an i32.
+pub const MAX_LETTERS: u64 = 195225786
+
+/// Scores 4 below zero against every residue, so it can never raise a score.
+const PAD: u8 = 24
+const FIRST: i8 = 12
+
+pub struct Entry { id: std.bytes.Bytes, letters: u64, priv at: u64 }
+
+/// Sixteen targets of similar length side by side: letter `j` of lane `k` is `packed[16 * j + k]`.
+struct Batch { ids: Vec<u64>, packed: Vec<u8> }
+
+@derive(Copy)
+struct Row { lo: simd<u8, 16>, hi: simd<u8, 16> }
+
+@derive(Copy)
+struct State { h: simd<i8, 16>, gap: simd<i8, 16> }
+
+@derive(Copy)
+struct Wide { h: simd<i16, 8>, gap: simd<i16, 8> }
+
+pub struct Library {
+    entries: Vec<Entry>,
+    /// Letters in all entries together.
+    letters: u64,
+    priv text: std.bytes.Bytes,
+    priv batches: Vec<Batch>,
+}
+
+@derive(Copy)
+pub struct Hit { entry: u64, score: i32 }
+
+@derive(Copy)
+pub struct TooLong { letters: u64 }
+
+pub fn Library.new() -> Library {
+    Library { entries: [], letters: 0, text: std.bytes.Bytes.new(), batches: [] }
+}
+
+pub fn Library.add(mut l: Library, id: [u8], seq: [u8]) fails { TooLong } {
+    if seq.len() > MAX_LETTERS { fail TooLong { letters: seq.len() } }
+    let name = std.bytes.Bytes.with_capacity(id.len())
+    name.push_bytes(id)
+    l.entries.push(Entry { id: name, letters: seq.len(), at: l.text.len() })
+    l.text.push_bytes(seq)
+    l.letters += seq.len()
+}
+
+/// Lays the entries out for searching. Call it once, after the last `add`.
+pub fn Library.pack(mut l: Library, threads: u64) needs { std.tasks.Tasks } {
+    let order = Vec.with_capacity<u64>(l.entries.len())
+    for i in 0..l.entries.len() { order.push(i) }
+    order.sort_by { a, b => l.entries[b].letters.cmp(l.entries[a].letters) }
+    let classes = gyrase.align.class_table()
+    let count = (order.len() + 15) / 16
+    let next = std.sync.Atomic.new(0u64)
+    let all = std.sync.Mutex.new(Vec.with_capacity<Batch>(count))
+    std.tasks.parallel_for(std.num.min(threads, count)) { _ =>
+        let mine: Vec<Batch> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            mine.push(interleave(order.slice(i * 16, std.num.min(i * 16 + 16, order.len())), l.entries, l.text, classes))
+        }
+        keep(all, move mine)
+    }
+    l.batches = std.sync.Mutex.into_inner(move all)
+    // Longest first, so that no thread starts a long batch at the very end.
+    l.batches.sort_by { a, b => b.packed.len().cmp(a.packed.len()) }
+    l.text = std.bytes.Bytes.new()
+}
+
+fn keep(all: std.sync.Mutex<Vec<Batch>>, move mine: Vec<Batch>) {
+    all.with { mut batches => batches.append_move(move mine) }
+}
+
+/// `ids` run from the longest entry to the shortest.
+fn interleave(move ids: Vec<u64>, entries: [Entry], text: [u8], classes: [u8; 256]) -> Batch {
+    let packed = Vec.filled<u8>((entries[ids[0]].letters + 3) / 4 * 64, PAD)
+    for lane in 0..ids.len() {
+        let e: view Entry = entries[ids[lane]]
+        let seq = text[e.at..e.at + e.letters]
+        for j in 0..seq.len() { packed[16 * j + lane] = classes[seq[j].to_u64()] }
+    }
+    Batch { ids, packed }
+}
+
+/// BLOSUM62 as byte tables: row `a` holds the score of `a` against each class of residue.
+fn rows() -> Vec<Row> {
+    let out: Vec<Row> = []
+    for a in 0..24u64 {
+        let line: [u8; 32] = [252; 32]
+        for b in 0..24u64 { line[b] = ((gyrase.align.BLOSUM62[a * 24 + b] + 256) % 256).to_u8() }
+        out.push(Row { lo: std.simd.u8x16.load(line, 0), hi: std.simd.u8x16.load(line, 16) })
+    }
+    out
+}
+
+/// The scores of every residue against four rows of sixteen target letters.
+fn profile(table: [Row], block: [u8], mut dst: [u8]) {
+    for k in 0..4u64 {
+        let low = std.simd.u8x16.load(block, k * 16)
+        let high = std.simd.u8x16.wrapping_sub(low, std.simd.u8x16.splat(16))
+        for a in 0..24u64 {
+            let lo = std.simd.u8x16.swizzle(table[a].lo, low)
+            let hi = std.simd.u8x16.swizzle(table[a].hi, high)
+            std.simd.u8x16.store(lo | hi, mut dst, a * 64 + k * 16)
+        }
+    }
+}
+
+/// One cell in each lane. A score of 0 is stored as -128, so saturation at the bottom restarts the
+/// alignment by itself. `across` and `down` are the gap scores for the next cell each way.
+@inline
+fn cell(diag: simd<i8, 16>, pair: simd<i8, 16>, mut across: simd<i8, 16>,
+        mut down: simd<i8, 16>, mut best: simd<i8, 16>) -> simd<i8, 16> {
+    let one = std.simd.i8x16.splat(1)
+    let d = std.simd.i8x16.sat_add(diag, pair)
+    best = std.simd.i8x16.max(best, d)
+    let h = std.simd.i8x16.max(d, std.simd.i8x16.max(across, down))
+    let open = std.simd.i8x16.sat_sub(h, std.simd.i8x16.splat(FIRST))
+    across = std.simd.i8x16.max(open, std.simd.i8x16.sat_sub(across, one))
+    down = std.simd.i8x16.max(open, std.simd.i8x16.sat_sub(down, one))
+    h
+}
+
+/// The best score of each lane, less 128. 127 means 255 or more.
+fn sweep(query: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
+    let zero = std.simd.i8x16.splat(-128)
+    let best = zero
+    let state = Vec.with_capacity<State>(query.len())
+    for _ in 0..query.len() { state.push(State { h: zero, gap: zero }) }
+    let scores: [u8; 1536] = [0; 1536]
+    for block in 0..(packed.len() / 64) {
+        profile(table, packed[block * 64..block * 64 + 64], mut scores)
+        let v0 = zero
+        let v1 = zero
+        let v2 = zero
+        let v3 = zero
+        let d0 = zero
+        let d1 = zero
+        let d2 = zero
+        let d3 = zero
+        for i in 0..query.len() {
+            let a = query[i].to_u64() * 64
+            let old = state[i]
+            let g = old.gap
+            let h0 = cell(d0, std.simd.i8x16.load(scores, a), mut g, mut v0, mut best)
+            let h1 = cell(d1, std.simd.i8x16.load(scores, a + 16), mut g, mut v1, mut best)
+            let h2 = cell(d2, std.simd.i8x16.load(scores, a + 32), mut g, mut v2, mut best)
+            let h3 = cell(d3, std.simd.i8x16.load(scores, a + 48), mut g, mut v3, mut best)
+            d0 = old.h
+            d1 = h0
+            d2 = h1
+            d3 = h2
+            state[i] = State { h: h3, gap: g }
+        }
+    }
+    std.simd.i8x16.to_array(best)
+}
+
+/// The same in 16 bits for up to eight lanes of a batch, less 32768. 32767 means 65,535 or more.
+fn sweep16(query: [u8], packed: [u8], lanes: [u64], letters: u64) -> [i16; 8] {
+    let zero = std.simd.i16x8.splat(-32768)
+    let one = std.simd.i16x8.splat(1)
+    let first = std.simd.i16x8.splat(FIRST.to_i16())
+    let best = zero
+    let state = Vec.with_capacity<Wide>(query.len())
+    for _ in 0..query.len() { state.push(Wide { h: zero, gap: zero }) }
+    let scores: [i16; 192] = [-4; 192]
+    for j in 0..letters {
+        for k in 0..lanes.len() {
+            let b = packed[16 * j + lanes[k]].to_u64()
+            for a in 0..24u64 {
+                scores[a * 8 + k] = if b == PAD.to_u64() { -4 } else { gyrase.align.BLOSUM62[b * 24 + a].to_i16() }
+            }
+        }
+        let down = zero
+        let diag = zero
+        for i in 0..query.len() {
+            let old = state[i]
+            let d = std.simd.i16x8.sat_add(diag, std.simd.i16x8.load_slice(scores, query[i].to_u64() * 8))
+            best = std.simd.i16x8.max(best, d)
+            let h = std.simd.i16x8.max(d, std.simd.i16x8.max(old.gap, down))
+            let open = std.simd.i16x8.sat_sub(h, first)
+            down = std.simd.i16x8.max(open, std.simd.i16x8.sat_sub(down, one))
+            diag = old.h
+            state[i] = Wide { h, gap: std.simd.i16x8.max(open, std.simd.i16x8.sat_sub(old.gap, one)) }
+        }
+    }
+    std.simd.i16x8.to_array(best)
+}
+
+/// One lane at a time, for scores of any size.
+fn single(query: [u8], packed: [u8], lane: u64, letters: u64) -> i32 {
+    let first = FIRST.to_i32()
+    let h = Vec.with_capacity<i32>(query.len())
+    let gap = Vec.with_capacity<i32>(query.len())
+    for _ in 0..query.len() { h.push(0); gap.push(0) }
+    let best = 0i32
+    for j in 0..letters {
+        let base = packed[16 * j + lane].to_u64() * 24
+        let diag = 0i32
+        let down = 0i32
+        for i in 0..query.len() {
+            let d = diag + gyrase.align.BLOSUM62[base + query[i].to_u64()]
+            diag = h[i]
+            let x = std.num.max(std.num.max(d, 0), std.num.max(down, gap[i]))
+            h[i] = x
+            down = std.num.max(x - first, down - 1)
+            gap[i] = std.num.max(x - first, gap[i] - 1)
+            best = std.num.max(best, x)
+        }
+    }
+    best
+}
+
+/// Scores one batch.
+fn score(query: [u8], entries: [Entry], b: Batch, table: [Row], mut out: Vec<Hit>) {
+    let small = sweep(query, b.packed, table)
+    let again: Vec<u64> = []
+    for k in 0..b.ids.len() {
+        if small[k] == 127 { again.push(k) } else { out.push(Hit { entry: b.ids[k], score: small[k].to_i32() + 128 }) }
+    }
+    let from = 0u64
+    while from < again.len() {
+        let lanes = again.slice(from, std.num.min(from + 8, again.len()))
+        from += 8
+        // Lanes run from the longest target to the shortest.
+        let big = sweep16(query, b.packed, lanes, entries[b.ids[lanes[0]]].letters)
+        for i in 0..lanes.len() {
+            let entry = b.ids[lanes[i]]
+            let exact = if big[i] == 32767 {
+                single(query, b.packed, lanes[i], entries[entry].letters)
+            } else { big[i].to_i32() + 32768 }
+            out.push(Hit { entry, score: exact })
+        }
+    }
+}
+
+fn hand_over(all: std.sync.Mutex<Vec<Hit>>, mine: [Hit]) {
+    all.with { mut hits => for hit in mine { hits.push(hit) } }
+}
+
+/// The `top` best entries for `query` (0 for all of them), best first, equal scores in file order.
+pub fn Library.search(l: Library, query: [u8], top: u64, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    let q = gyrase.align.classes(query, gyrase.align.class_table())
+    let table = rows()
+    let next = std.sync.Atomic.new(0u64)
+    let all = std.sync.Mutex.new(Vec.with_capacity<Hit>(l.entries.len()))
+    std.tasks.parallel_for(std.num.min(threads, l.batches.len())) { _ =>
+        let mine: Vec<Hit> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= l.batches.len() { break }
+            score(q, l.entries, l.batches[i], table, mut mine)
+        }
+        hand_over(all, mine)
+    }
+    let hits = best_of(std.sync.Mutex.into_inner(move all), top)
+    hits.sort_by { a, b => if a.score == b.score { a.entry.cmp(b.entry) } else { b.score.cmp(a.score) } }
+    if top > 0 && hits.len() > top { hits.truncate(top) }
+    hits
+}
+
+/// Drops hits that cannot be among the `top` best, so that only a few need sorting.
+fn best_of(move hits: Vec<Hit>, top: u64) -> Vec<Hit> {
+    if top == 0 || hits.len() <= top { return hits }
+    let count: [u64; 1024] = [0; 1024]
+    for hit in hits { count[std.num.min(hit.score, 1023).to_u64()] += 1 }
+    let floor = 1023u64
+    let seen = count[floor]
+    while seen < top { floor -= 1; seen += count[floor] }
+    let kept = Vec.with_capacity<Hit>(seen)
+    for hit in hits { if hit.score.to_u64() >= floor { kept.push(hit) } }
+    kept
+}
+
+const LAMBDA: f64 = 0.267
+const K: f64 = 0.041
+
+/// The score in bits, comparable between scoring systems.
+pub fn bits(score: i32) -> f64 { (LAMBDA * score.to_f64() - std.f64.ln(K)) / std.f64.ln(2.0) }
+
+/// How many hits this good chance alone would give. BLAST first shortens both lengths a little, so
+/// its values are somewhat smaller.
+pub fn expected(score: i32, query: u64, letters: u64) -> f64 {
+    K * query.to_f64() * letters.to_f64() * std.f64.exp(0.0 - LAMBDA * score.to_f64())
+}

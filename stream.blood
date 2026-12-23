@@ -1,0 +1,184 @@
+/// Reads sequence files of any size: plain or gzipped, from disk, a pipe or standard input. Memory
+/// holds one window of the file plus the current record.
+namespace gyrase.stream
+
+/// How much is read at a time.
+const WINDOW: u64 = 1048576
+const ZIPPED: u64 = 262144
+/// The empty block that ends every complete bgzip file.
+const MARK: [u8; 28] = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0\x42\x43\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0"
+
+/// A damaged file and what is wrong with it.
+@derive(Eq, Show)
+pub struct Broken { path: str, why: str }
+
+/// An open input. Close it with `defer input.close()`.
+pub linear enum Input { Stdin, File { fd: std.os.Fd } }
+
+/// Opens `path`, or standard input for `-`.
+pub fn Input.open(path: str) -> Input needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "-" { return Input.Stdin }
+    Input.File { fd: std.sys.Fs.open(path, .Read)? }
+}
+
+pub fn Input.close(move input: Input) needs { std.sys.Fs } {
+    match move input {
+        .Stdin => {},
+        .File { fd } => std.sys.Fs.close_quiet(move fd),
+    }
+}
+
+/// Appends at most the free space of `into`. 0 means the end.
+fn Input.read(input: Input, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match input {
+        .Stdin => std.sys.Stdio.read_in(mut into)?,
+        .File { fd } => std.sys.Fs.read_some(fd, mut into)?,
+    }
+}
+
+/// Records of one input, in order.
+pub struct Reader {
+    priv path: str,
+    priv buf: std.bytes.Bytes,
+    priv cur: gyrase.fastx.Cursor,
+    priv last: bool,
+    priv zipped: bool,
+    priv gzip: std.compress.gzip.Decoder,
+    priv raw: std.bytes.Bytes,
+    priv plain: Vec<u8>,
+    priv bgzip: bool,
+    priv tail: std.bytes.Bytes,
+}
+
+/// Reads far enough to know the format. `path` only names the input in errors.
+pub fn Reader.new(input: Input, path: str) -> Reader
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
+    let r = Reader {
+        path: path.clone(),
+        buf: std.bytes.Bytes.with_capacity(WINDOW * 2),
+        cur: gyrase.fastx.Cursor { at: 0, count: 0, format: .Fasta },
+        last: false,
+        zipped: false,
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }),
+        raw: std.bytes.Bytes.new(),
+        plain: [],
+        bgzip: false,
+        tail: std.bytes.Bytes.new(),
+    }
+    // A pipe may hand over one byte at a time, so it may take many reads to see the signature.
+    while !r.last && r.buf.len() < 18 { r.more(input)? }
+    let head = r.buf.view_of()
+    if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
+        r.zipped = true
+        r.bgzip = head.len() >= 18 && (head[3] & 4) != 0 && head[12] == 'B' && head[13] == 'C'
+        r.raw = std.mem.replace(mut r.buf, std.bytes.Bytes.with_capacity(WINDOW * 2))
+        r.last = false
+        r.keep_tail()
+        r.inflate(input, true)?
+    }
+    while !r.last && gyrase.fastx.skip_blank(r.buf, 0) + 3 > r.buf.len() { r.more(input)? }
+    r.cur = try { gyrase.fastx.open(r.buf)? } catch { e => fail r.broken(e) }
+    r
+}
+
+pub fn Reader.format(r: Reader) -> gyrase.fastx.Format { r.cur.format }
+
+/// Reads the next record into `rec`. Returns false at the end.
+pub fn Reader.next(mut r: Reader, input: Input, mut rec: gyrase.fastx.Record) -> bool
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
+    loop {
+        let found = try { gyrase.fastx.step(r.buf, r.last, mut r.cur, mut rec)? } catch { e => fail r.broken(e) }
+        match found {
+            .Got => return true,
+            .End => {
+                if r.unfinished() {
+                    std.sys.Stdio.eprintln("gyrase: warning: ${r.path}: no bgzip end marker, so the end of the file may be missing")
+                }
+                return false
+            },
+            .More => {
+                r.buf.consume(r.cur.at)
+                r.cur.at = 0
+                r.more(input)?
+            },
+        }
+    }
+}
+
+/// Appends a window of input, or marks the end. A record longer than the window doubles the next read,
+/// so one very long line is not searched over and over.
+fn Reader.more(mut r: Reader, input: Input)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
+    if r.zipped {
+        r.inflate(input, false)?
+        return
+    }
+    let want = std.num.max(WINDOW, r.buf.len())
+    let goal = r.buf.len() + want
+    r.buf.reserve(want)
+    while r.buf.len() < goal {
+        if read_named(input, r.path, mut r.buf)? == 0 { r.last = true; return }
+        // Hand over what a slow pipe has given rather than waiting for a full window.
+        if r.buf.len() * 2 >= goal { return }
+    }
+}
+
+fn read_named(input: Input, path: str, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    try { input.read(mut into)? } catch { e => fail std.sys.IoError { kind: e.kind, path: path.clone() } }
+}
+
+fn Reader.broken(r: Reader, e: gyrase.fastx.Bad) -> Broken {
+    Broken { path: r.path.clone(), why: "record ${e.record}: ${e.why}" }
+}
+
+/// Remembers the last bytes of the compressed file.
+fn Reader.keep_tail(mut r: Reader) {
+    if !r.bgzip { return }
+    let n = r.raw.len()
+    r.tail.push_bytes(r.raw.view_of()[n - std.num.min(n, MARK.len)..n])
+    if r.tail.len() > MARK.len { r.tail.consume(r.tail.len() - MARK.len) }
+}
+
+/// Whether this is a bgzip file without its end marker. Such a file unpacks without an error even
+/// when whole blocks are missing from its end.
+pub fn Reader.unfinished(r: Reader) -> bool { r.last && r.bgzip && r.tail.view_of() != MARK }
+
+/// Appends about a window of unzipped data. `first` means `raw` already holds unread input.
+fn Reader.inflate(mut r: Reader, input: Input, first: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
+    try { r.unzip(input, first)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail Broken { path: r.path.clone(), why: "the gzip data is damaged or cut short" },
+    }
+}
+
+fn Reader.unzip(mut r: Reader, input: Input, first: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.compress.gzip.Error } {
+    let want = std.num.max(WINDOW, r.buf.len())
+    let fresh = first
+    r.plain.clear()
+    while r.plain.len() < want {
+        let room = want - r.plain.len()
+        if !fresh {
+            let (_, drained) = r.gzip.push_bounded(b"", room, mut r.plain)?
+            if drained > 0 { continue }
+            r.raw.clear()
+            r.raw.reserve(ZIPPED)
+            if read_named(input, r.path, mut r.raw)? == 0 {
+                if r.gzip.finish_bounded(room, mut r.plain)? == 0 { r.last = true; break }
+                continue
+            }
+            r.keep_tail()
+        }
+        fresh = false
+        let _ = r.gzip.push_bounded(r.raw, room, mut r.plain)?
+    }
+    r.buf.push_bytes(r.plain)
+}

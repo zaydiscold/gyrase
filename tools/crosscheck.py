@@ -2,7 +2,7 @@
 
 usage: python crosscheck.py GYRASE SEQKIT
 """
-import collections, gzip, os, random, subprocess, sys, tempfile
+import collections, gzip, math, os, random, subprocess, sys, tempfile
 from Bio.Align import PairwiseAligner, substitution_matrices
 from Bio.Seq import Seq
 from Bio.SeqUtils.ProtParam import ProteinAnalysis
@@ -153,6 +153,35 @@ with tempfile.TemporaryDirectory() as d:
                     mine = rescore(row, q, ts[row[1]], pair, go, ge)
                     if not int(row[2]) == want == mine: wrong.append((q, ts[row[1]], row[2], want, mine))
             expect(f"{mode} {kind} alignment vs Biopython", n, wrong)
+
+    # library search against Biopython: unrelated, related, repeated, odd and very long sequences
+    al = PairwiseAligner()
+    al.substitution_matrix, al.mode, al.open_gap_score, al.extend_gap_score = blosum, "local", -12, -1
+    qs = {f"q{i}": pick(AA, n) for i, n in enumerate((1, 2, 15, 16, 17, 60, 350, 900))}
+    qs["odd"], qs["w"] = "MKBZXUO*jwWCHK-LL", "W" * 6000
+    ts = {}
+    for i in range(700):
+        k = rng.choice(list(qs)[:9])
+        s = qs[k]
+        for _ in range(rng.randint(0, 12)): s = mutate(s, AA)
+        ts[f"t{i}"] = pick(AA + "BZXU*", rng.randint(1, 500)) if i % 2 else pick(AA, rng.randint(0, 40)) + s
+    ts.update({f"w{n}": "W" * n for n in (1, 22, 23, 24, 25, 2978, 2979, 5957, 5958, 6000)}, empty="")
+    fasta(p("q.fa"), qs.items()); fasta(p("t.fa"), ts.items())
+    clean = lambda s: "".join(c if c in blosum.alphabet else "X" for c in s.upper())
+    total, order, wrong = sum(map(len, ts.values())), {k: i for i, k in enumerate(ts)}, []
+    out = run(gyrase, "search", "-n", "0", p("q.fa"), p("t.fa"))
+    rows = [l.split("\t") for l in out.splitlines()[1:]]
+    for q, t, score, bits, e in rows:
+        want = round(al.score(clean(qs[q]), clean(ts[t]))) if ts[t] else 0
+        if int(score) != want: wrong.append((q, t, score, want)); continue
+        if abs(float(bits) - (.267 * want - math.log(.041)) / math.log(2)) > .00051: wrong.append((q, t, bits))
+        if not math.isclose(float(e), .041 * len(qs[q]) * total * math.exp(-.267 * want), rel_tol=1e-6, abs_tol=1e-300): wrong.append((q, t, e))
+    expect(f"search vs Biopython ({sum(int(r[2]) > 254 for r in rows)} over 254, {sum(int(r[2]) > 65534 for r in rows)} over 65,534)", len(qs) * len(ts), wrong)
+    ranked = sorted(rows, key=lambda r: (list(qs).index(r[0]), -int(r[2]), order[r[1]]))
+    top = [r for q in qs for r in [r for r in ranked if r[0] == q][:7]]
+    same = [run(gyrase, "search", "-n", "0", "-t", t, p("q.fa"), p("t.fa")) == out for t in ("1", "3", "16")]
+    few = [l.split("\t") for l in run(gyrase, "search", "-n", "7", p("q.fa"), p("t.fa")).splitlines()[1:]]
+    expect("search order, ties, -n and thread counts", 5, [n for n, ok in enumerate([ranked == rows, few == top, *same]) if not ok])
 
     # protein properties against Biopython
     prots = {f"p{i}": pick(AA, rng.randint(2, 600)) for i in range(500)}

@@ -41,40 +41,70 @@ pub fn count_at_least(xs: [u8], floor: u8) -> u64 {
     total
 }
 
-pub fn summarize(data: [u8]) -> Summary fails { gyrase.fastx.Bad } {
-    let cur = gyrase.fastx.open(data)?
-    let rec = gyrase.fastx.Record.new()
-    let s = Summary { fastq: cur.format == .Fastq }
-    let lengths: Vec<u64> = []
-    while gyrase.fastx.next(data, mut cur, mut rec)? {
-        let n = rec.seq.len()
-        lengths.push(n)
-        s.bases += n
-        s.gc += gyrase.dna.count_gc(rec.seq)
-        if s.fastq {
-            s.q20 += count_at_least(rec.qual, 33 + 20)
-            s.q30 += count_at_least(rec.qual, 33 + 30)
-        }
-    }
-    s.records = lengths.len()
-    if s.records > 0 {
-        lengths.sort()
-        s.shortest = lengths[0]
-        s.longest = lengths[s.records - 1]
-        s.n50 = n50(lengths, s.bases)
-    }
-    s
+/// How many records have each length. Lengths under 65,536 share a table, so a file of a billion
+/// short reads needs no more memory than a small one.
+pub struct Lengths { priv short: Vec<u64>, priv long: Vec<u64>, count: u64, total: u64 }
+
+pub fn Lengths.new() -> Lengths {
+    let short = Vec.with_capacity<u64>(65536)
+    for _ in 0..65536u64 { short.push(0) }
+    Lengths { short, long: [], count: 0, total: 0 }
+}
+
+pub fn Lengths.add(mut l: Lengths, n: u64) {
+    if n < 65536 { l.short[n] += 1 } else { l.long.push(n) }
+    l.count += 1
+    l.total += n
+}
+
+pub fn Lengths.shortest(mut l: Lengths) -> u64 {
+    for n in 0..65536u64 { if l.short[n] > 0 { return n } }
+    l.long.sort()
+    if l.long.len() > 0 { l.long[0] } else { 0 }
+}
+
+pub fn Lengths.longest(mut l: Lengths) -> u64 {
+    l.long.sort()
+    if l.long.len() > 0 { return l.long[l.long.len() - 1] }
+    let n = 65536u64
+    while n > 0 { n -= 1; if l.short[n] > 0 { return n } }
+    0
 }
 
 /// The length L such that sequences of length L or more hold at least half of all bases.
-/// `sorted` runs from shortest to longest.
-pub fn n50(sorted: [u64], bases: u64) -> u64 {
+pub fn Lengths.n50(mut l: Lengths) -> u64 {
+    l.long.sort()
     let sum = 0u64
-    let i = sorted.len()
+    let i = l.long.len()
     while i > 0 {
         i -= 1
-        sum += sorted[i]
-        if sum * 2 >= bases { return sorted[i] }
+        sum += l.long[i]
+        if sum * 2 >= l.total { return l.long[i] }
+    }
+    let n = 65536u64
+    while n > 0 {
+        n -= 1
+        sum += n * l.short[n]
+        if l.short[n] > 0 && sum * 2 >= l.total { return n }
     }
     0
+}
+
+/// Running totals over the records of one file.
+pub fn Summary.add(mut s: Summary, rec: gyrase.fastx.Record, mut lengths: Lengths) {
+    lengths.add(rec.seq.len())
+    s.gc += gyrase.dna.count_gc(rec.seq)
+    if s.fastq {
+        s.q20 += count_at_least(rec.qual, 33 + 20)
+        s.q30 += count_at_least(rec.qual, 33 + 30)
+    }
+}
+
+/// Fills in what is only known at the end.
+pub fn Summary.finish(mut s: Summary, mut lengths: Lengths) {
+    s.records = lengths.count
+    s.bases = lengths.total
+    s.shortest = lengths.shortest()
+    s.longest = lengths.longest()
+    s.n50 = lengths.n50()
 }

@@ -14,19 +14,63 @@ fn aa(seq: [u8]) -> str {
     text(out)
 }
 
+fn next(data: [u8], mut cur: gyrase.fastx.Cursor, mut rec: gyrase.fastx.Record) -> bool fails { gyrase.fastx.Bad } {
+    gyrase.fastx.step(data, true, mut cur, mut rec)? == .Got
+}
+
 /// Reads all of `data` back as `name:seq:qual|` per record.
 fn dump(data: [u8]) -> str fails { gyrase.fastx.Bad } {
     let cur = gyrase.fastx.open(data)?
     let rec = gyrase.fastx.Record.new()
     let out = std.bytes.Bytes.new()
-    while gyrase.fastx.next(data, mut cur, mut rec)? {
-        out.push_bytes(rec.name)
-        out.push_byte(':')
-        out.push_bytes(rec.seq)
-        out.push_byte(':')
-        out.push_bytes(rec.qual)
-        out.push_byte('|')
+    while next(data, mut cur, mut rec)? { put(rec, mut out) }
+    text(out)
+}
+
+/// `name:seq:qual|` of one record.
+fn put(rec: gyrase.fastx.Record, mut out: std.bytes.Bytes) {
+    out.push_bytes(rec.name)
+    out.push_byte(':')
+    out.push_bytes(rec.seq)
+    out.push_byte(':')
+    out.push_bytes(rec.qual)
+    out.push_byte('|')
+}
+
+/// The same as `dump`, with `data` arriving `size` bytes at a time.
+fn dump_pieces(data: [u8], size: u64) -> str fails { gyrase.fastx.Bad } {
+    let cur = gyrase.fastx.open(data)?
+    let rec = gyrase.fastx.Record.new()
+    let out = std.bytes.Bytes.new()
+    let window = std.bytes.Bytes.new()
+    let given = std.num.min(cur.at + size, data.len())
+    window.push_bytes(data[0..given])
+    loop {
+        match gyrase.fastx.step(window, given == data.len(), mut cur, mut rec)? {
+            .Got => put(rec, mut out),
+            .End => break,
+            .More => {
+                window.consume(cur.at)
+                cur.at = 0
+                let to = std.num.min(given + size, data.len())
+                window.push_bytes(data[given..to])
+                given = to
+            },
+        }
     }
+    text(out)
+}
+
+/// The same as `dump`, through the file reader.
+fn dump_file(path: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, path)?
+    let rec = gyrase.fastx.Record.new()
+    let out = std.bytes.Bytes.new()
+    while reader.next(input, mut rec)? { put(rec, mut out) }
     text(out)
 }
 
@@ -48,11 +92,103 @@ test "fastq: qualities may start with @ or +" {
     assert dump(b"@r\n\n+\n\n")? == "r::|"
 }
 
+test "fastq: sequence and qualities may run over several lines" {
+    assert dump(b"@r1\nACG\nTT\n+\n@I+\nII\n@r2\nA\n+\nI\n")? == "r1:ACGTT:@I+II|r2:A:I|"
+}
+
+test "a byte order mark before the first record is skipped" {
+    assert dump(b"\xef\xbb\xbf>a\nAC\n")? == "a:AC:|"
+}
+
+test "a file read in pieces of any size gives the same records" {
+    let files: [str; 6] = [
+        ">a one\nACG\nT\n\n>b\r\nGG  \r\nCC\r\n>c\n>d\nA",
+        "\n\n>x\n\n\nAC\n>y",
+        "@r1 x\nACGT\n+\n@+II\n@r2\nA\n+r2\n+\n\n",
+        "@r1\r\nACG\r\nTT\r\n+\r\n@I+\r\nII\r\n@r2\nA\n+\nI",
+        "@r\n\n+\n\n@s\nA\n+\nI\n",
+        "",
+    ]
+    for f in files {
+        let whole = dump(f)?
+        for size in 1..f.len + 2 { assert dump_pieces(f, size)? == whole }
+    }
+}
+
+test "a damaged file gives the same complaint in pieces" {
+    let files: [str; 5] = [
+        "@r1\nAC\n+\nII\n@r2\nACGT\n+\nII\n",
+        "@r1\nACGT\n",
+        "@r1\nACGT\n@r2\nACGT\n+\nIIII\n",
+        "@r1\nAC\n+\nIII\n@r2\nA\n+\nI\n",
+        "@r1\nAC\n+\nII\nACGT\n",
+    ]
+    for f in files {
+        let whole = try dump(f)
+        assert whole is .Err
+        for size in 1..f.len + 2 { assert (try dump_pieces(f, size)) == whole }
+    }
+}
+
+test "the length table agrees with sorting every length" (seed: u64, mut random: std.Tape) {
+    let table = gyrase.stats.Lengths.new()
+    let all: Vec<u64> = []
+    let total = 0u64
+    for _ in 0..random.pick(12) {
+        let n = if random.pick(3) == 0 { 65530 + random.pick(12) } else { random.pick(9) }
+        table.add(n)
+        all.push(n)
+        total += n
+    }
+    all.sort()
+    assert table.total == total && table.count == all.len()
+    if all.len() > 0 {
+        assert table.shortest() == all[0] && table.longest() == all[all.len() - 1]
+        assert table.n50() == n50(all, total)
+    }
+}
+
+/// N50 the obvious way. `sorted` runs from shortest to longest.
+fn n50(sorted: [u64], bases: u64) -> u64 {
+    let sum = 0u64
+    let i = sorted.len()
+    while i > 0 {
+        i -= 1
+        sum += sorted[i]
+        if sum * 2 >= bases { return sorted[i] }
+    }
+    0
+}
+
 test "malformed files are refused with the record number" {
     let short = try dump(b"@r1\nAC\n+\nII\n@r2\nACGT\n+\nII\n")
     assert short is .Err(e) && e.record == 2 && e.why.contains("lengths differ")
     assert (try dump(b"@r1\nACGT\n")) is .Err
     assert (try dump(b"ACGT\n")) is .Err
+}
+
+test "spaces inside a FASTA sequence are not letters" {
+    assert dump(b">a\nAC GT\n A\tC \n>b\nACGTACGTACGTACGT ACGT\n")? == "a:ACGTAC:|b:ACGTACGTACGTACGTACGT:|"
+    assert dump(b">a\r\r\nAC\r\r\n")? == "a:AC:|"
+}
+
+test "bytes that cannot be data are refused" {
+    assert refusal(b">a\nAC\0GT\n").contains("not a letter")
+    assert refusal(b">a\nACGTACGTACGTACGTAC\xc2\xa0GT\n").contains("not a letter")
+    assert refusal(b"@a\nAC GT\n+\nIIIII\n").contains("not a letter")
+    assert refusal(b"@a\nAC\n+\nI\x07\n").contains("quality")
+    assert refusal(b"@a\nACGTACGTACGTACGTACGT\n+\nIIIIIII\x7fIIIIIIIIIIII\n").contains("quality")
+    assert refusal(b">a\rACGT\r>b\rTT\r").contains("old Mac")
+}
+
+test "the name after + must match when it is there" {
+    assert dump(b"@a x\nAC\n+a x\nII\n@b y\nA\n+b\nI\n")? == "a x:AC:II|b y:A:I|"
+    assert refusal(b"@a\nAC\n+b\nII\n").contains("after '+'")
+}
+
+fn refusal(data: [u8]) -> str {
+    let result = try dump(data)
+    match result { .Err(e) => e.why, .Ok(_) => "read without complaint" }
 }
 
 test "reverse complement keeps case and IUPAC codes" {
@@ -85,9 +221,9 @@ test "vector counts match a plain loop" (seed: u64, mut random: std.Tape) {
     assert gyrase.stats.count_at_least(v, 63) == high
 }
 
-test "n50" {
-    assert gyrase.stats.n50([2, 2, 2, 3, 3, 4, 8, 8], 32) == 8
-    assert gyrase.stats.n50([1, 1, 1], 3) == 1
+test "n50 of known lists" {
+    assert n50([2, 2, 2, 3, 3, 4, 8, 8], 32) == 8
+    assert n50([1, 1, 1], 3) == 1
 }
 
 test "k-mers fold strands together and skip N" {
@@ -147,6 +283,107 @@ test "gzipped input is unzipped, including joined members" {
         let z2 = std.compress.gzip.compress(b"GT\n")
         for b in z2 { z.push(b) }
         std.sys.Fs.write("/x.gz", z)?
-        assert dump(gyrase.load("/x.gz")?)? == "a:ACGT:|"
+        assert dump_file("/x.gz")? == "a:ACGT:|"
     }
+}
+
+fn complaint(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try { dump_file(path)? } catch { gyrase.stream.Broken { path: named, why } => "$named: $why", _ => ? }
+}
+
+/// Whether the reader thinks `file` lost its end.
+fn unfinished(file: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    std.sys.Fs.write("/b.gz", file.to_vec())?
+    let input = gyrase.stream.Input.open("/b.gz")?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, "/b.gz")?
+    let rec = gyrase.fastx.Record.new()
+    while reader.next(input, mut rec)? {}
+    reader.unfinished()
+}
+
+test "a bgzip file without its end marker is noticed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let plain = std.compress.gzip.compress(b">a\nAC\n")
+        assert !unfinished(plain)?
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\0\0")
+        block.push_bytes(plain[10..plain.len()])
+        assert unfinished(block)?
+        block.push_bytes(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0")
+        assert !unfinished(block)?
+    }
+}
+
+test "a damaged file is named in the complaint" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let z = std.compress.gzip.compress(b">a\nACGTTGCA\n")
+        std.sys.Fs.write("/cut.gz", z[0..z.len() - 6].to_vec())?
+        std.sys.Fs.write("/bad.fq", b"@a\nAC\n+\nI\n")?
+        assert complaint("/cut.gz")?.starts_with("/cut.gz: the gzip data")
+        assert complaint("/bad.fq")?.starts_with("/bad.fq: record 1:")
+    }
+}
+
+/// Every score of `query` against `targets`, in order.
+fn search_all(query: [u8], targets: [Vec<u8>]) -> Vec<i32> needs { std.tasks.Tasks } fails { gyrase.search.TooLong } {
+    let library = gyrase.search.Library.new()
+    for t in targets { library.add(b"t", t)? }
+    library.pack(2)
+    let hits: Vec<gyrase.search.Hit> = library.search(query, 0, 2)
+    hits.sort_by { a, b => a.entry.cmp(b.entry) }
+    let out: Vec<i32> = []
+    for hit in hits { out.push(hit.score) }
+    out
+}
+
+fn random_protein(mut random: std.Tape, most: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    // Mostly tryptophan and cysteine, so that scores climb fast.
+    for _ in 0..random.pick(most) { v.push(if random.pick(3) == 0 { gyrase.align.ALPHABET[random.pick(24)] } else { 'W' }) }
+    v
+}
+
+test "search gives the same scores as align" (seed: u64, mut random: std.Tape) {
+    let query = random_protein(mut random, 50)
+    let targets: Vec<Vec<u8>> = []
+    for _ in 0..random.pick(20) + 1 { targets.push(random_protein(mut random, 50)) }
+    let scores: Vec<i32> = provide { std.tasks.Tasks.Deterministic } { search_all(query, targets)? }
+    let o = gyrase.align.Options { mode: .Local, scoring: .Blosum62, open: 11, extend: 1 }
+    for i in 0..targets.len() { assert scores[i] == gyrase.align.align(query, targets[i], o)?.score }
+}
+
+test "search scores just below and above what one byte holds" {
+    let w: [u8; 40] = ['W'; 40]
+    let targets: Vec<Vec<u8>> = []
+    for n in 20..27u64 { targets.push(w[0..n].to_vec()) }
+    let scores: Vec<i32> = provide { std.tasks.PoolTasks } { search_all(w, targets)? }
+    assert scores == [220, 231, 242, 253, 264, 275, 286]
+    let edge = w[0..23].to_vec()
+    edge.push('*')
+    let end = w[0..23].to_vec()
+    end.push('*')
+    // 23 W are 253, and a stop codon against itself adds 1.
+    let top: Vec<i32> = provide { std.tasks.PoolTasks } { search_all(edge, [end])? }
+    assert top == [254]
+}
+
+test "search past what 16 bits hold" {
+    let long: Vec<u8> = []
+    for _ in 0..5960u64 { long.push('W') }
+    let targets: Vec<Vec<u8>> = [long.clone(), long[0..5957].to_vec(), long[0..5958].to_vec(), b"W".to_vec()]
+    let scores: Vec<i32> = provide { std.tasks.PoolTasks } { search_all(long, targets)? }
+    assert scores == [65560, 65527, 65538, 11]
+}
+
+test "search keeps the best hits and file order for ties" {
+    let library = gyrase.search.Library.new()
+    for t in ["WWW", "CCC", "WW", "WWW", "WCW", "WWW"] { library.add(t, t)? }
+    provide { std.tasks.PoolTasks } { library.pack(3) }
+    let hits: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { library.search(b"WWW", 2, 4) }
+    assert hits.len() == 2 && hits[0].entry == 0 && hits[1].entry == 3 && hits[1].score == 33
+    let none: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { library.search(b"", 0, 1) }
+    assert none.len() == 6 && none[0].score == 0
 }

@@ -1,5 +1,6 @@
-/// FASTA and FASTQ reading. The reader walks one in-memory buffer and refills a caller-owned
-/// `Record`, so a file of a million reads does not allocate a million times.
+/// FASTA and FASTQ parsing over a buffer, refilling a caller-owned `Record` so a file of a million
+/// reads does not allocate a million times. [[gyrase.stream]] runs the same parser over a file of
+/// any size.
 namespace gyrase.fastx
 
 /// A malformed file: which record (counted from 1) and what is wrong with it.
@@ -28,21 +29,29 @@ pub fn Record.id(r: Record) -> [u8] {
     name[0..n]
 }
 
-/// Position in the buffer. `count` is how many records have been read.
+/// Position in the buffer. `count` is how many records have been started. `inside` is true while a
+/// FASTA record is half read because the buffer ran out.
 @derive(Copy)
-pub struct Cursor { at: u64, count: u64, format: Format }
+pub struct Cursor { at: u64, count: u64, format: Format, inside: bool = false }
+
+/// What one [[step]] found. `More` means the buffer ended inside a record: drop everything before
+/// `cur.at`, append more input and call again with the same `rec`.
+@derive(Copy, Eq, Show)
+pub enum Step { Got, End, More }
 
 /// Finds the first record and decides the format from its first byte.
 /// An empty (or blank) file is a valid FASTA with no records.
 pub fn open(data: [u8]) -> Cursor fails { Bad } {
-    let at = skip_blank(data, 0)
+    let bom = if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3u64 } else { 0u64 }
+    let at = skip_blank(data, bom)
     if at >= data.len() { return Cursor { at, count: 0, format: .Fasta } }
     if data[at] == '>' { return Cursor { at, count: 0, format: .Fasta } }
     if data[at] == '@' { return Cursor { at, count: 0, format: .Fastq } }
     fail Bad { record: 1, why: "expected '>' (FASTA) or '@' (FASTQ) at the start" }
 }
 
-fn skip_blank(data: [u8], from: u64) -> u64 {
+/// The first position from `from` that is not a space, tab or line end.
+pub fn skip_blank(data: [u8], from: u64) -> u64 {
     let at = from
     while at < data.len() && (data[at] == '\n' || data[at] == '\r' || data[at] == ' ' || data[at] == '\t') { at += 1 }
     at
@@ -55,45 +64,130 @@ fn trim_end(data: [u8], start: u64, end: u64) -> u64 {
     e
 }
 
-/// Reads the next record into `rec`. Returns false at the end of the buffer.
-pub fn next(data: [u8], mut cur: Cursor, mut rec: Record) -> bool fails { Bad } {
+/// Whether the line that ended at `at` may continue in input not read yet.
+@inline
+fn cut_short(data: [u8], at: u64, last: bool) -> bool {
+    !last && at == data.len() && data[at - 1] != '\n'
+}
+
+/// Whether every byte is a visible ASCII character, `!` to `~`.
+fn visible(xs: [u8]) -> bool {
+    let low = std.simd.u8x16.splat('!')
+    let top = std.simd.u8x16.splat(0)
+    let at = 0u64
+    while at + 16 <= xs.len() {
+        top = std.simd.u8x16.max(top, std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(xs, at), low))
+        at += 16
+    }
+    for x in std.simd.u8x16.to_array(top) { if x > '~' - '!' { return false } }
+    while at < xs.len() {
+        if xs[at] < '!' || xs[at] > '~' { return false }
+        at += 1
+    }
+    true
+}
+
+/// Drops the spaces that pasted sequences have between blocks of letters.
+fn tidy(record: u64, mut seq: std.bytes.Bytes) fails { Bad } {
+    if visible(seq) { return }
+    let kept = std.bytes.Bytes.with_capacity(seq.len())
+    for b in seq.view_of() {
+        if b >= '!' && b <= '~' { kept.push_byte(b); continue }
+        if b != ' ' && b != '\t' && b != '\r' { fail Bad { record, why: "the sequence holds a byte that is not a letter" } }
+    }
+    seq = kept
+}
+
+/// Copies a header. A carriage return inside it means the whole file has old Mac line ends, which
+/// would otherwise read as one empty record.
+fn header(record: u64, line: [u8], mut name: std.bytes.Bytes) fails { Bad } {
+    let end = line.len()
+    while end > 0 && line[end - 1] == '\r' { end -= 1 }
+    if std.bytes.find_byte(line, 0, end, '\r') < end {
+        fail Bad { record, why: "the lines end in bare carriage returns (old Mac format); convert them to newlines first" }
+    }
+    name.push_bytes(line[0..end])
+}
+
+/// Reads one record from `data`. `last` says no more input follows `data`.
+pub fn step(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fails { Bad } {
+    if cur.inside { return sequence(data, last, mut cur, mut rec)? }
     rec.name.clear()
     rec.seq.clear()
     rec.qual.clear()
     let at = skip_blank(data, cur.at)
-    if at >= data.len() { cur.at = at; return false }
-    cur.count += 1
-    let n = cur.count
+    cur.at = at
+    if at >= data.len() { return if last { .End } else { .More } }
+    let n = cur.count + 1
+    if data[at] != (if cur.format == .Fasta { '>' } else { '@' }) {
+        fail Bad { record: n, why: if cur.format == .Fasta { "expected '>'" } else { "expected '@' at the start of a record" } }
+    }
+    let start = at + 1
+    let end = std.bytes.next_line(data, mut at)
+    if cut_short(data, at, last) { return .More }
+    header(n, data[start..end], mut rec.name)?
     if cur.format == .Fasta {
-        if data[at] != '>' { fail Bad { record: n, why: "expected '>'" } }
-        let start = at + 1
-        let end = std.bytes.next_line(data, mut at)
-        rec.name.push_bytes(data[start..end])
-        while at < data.len() && data[at] != '>' {
-            let s = at
-            let e = std.bytes.next_line(data, mut at)
-            rec.seq.push_bytes(data[s..trim_end(data, s, e)])
+        cur.at = at
+        cur.count = n
+        cur.inside = true
+        return sequence(data, last, mut cur, mut rec)?
+    }
+    // Sequence lines run to the '+' line, then quality lines run until there is one score per base.
+    // Qualities may start with '@' or '+', so only their length says where they end.
+    loop {
+        if at >= data.len() {
+            if !last { return .More }
+            fail Bad { record: n, why: "file ends before the '+' line" }
         }
-    } else {
-        if data[at] != '@' { fail Bad { record: n, why: "expected '@' (multi-line FASTQ is not supported)" } }
-        let start = at + 1
-        let end = std.bytes.next_line(data, mut at)
-        rec.name.push_bytes(data[start..end])
-        if at >= data.len() { fail Bad { record: n, why: "file ends before the sequence" } }
+        if data[at] == '+' { break }
+        if data[at] == '@' || data[at] == '>' { fail Bad { record: n, why: "expected '+' after the sequence" } }
         let s = at
-        let se = std.bytes.next_line(data, mut at)
-        rec.seq.push_bytes(data[s..trim_end(data, s, se)])
-        if at >= data.len() || data[at] != '+' { fail Bad { record: n, why: "expected '+' (truncated or multi-line FASTQ)" } }
-        let _ = std.bytes.next_line(data, mut at)
-        if at < data.len() {
-            let q = at
-            let qe = std.bytes.next_line(data, mut at)
-            rec.qual.push_bytes(data[q..trim_end(data, q, qe)])
+        let e = std.bytes.next_line(data, mut at)
+        if cut_short(data, at, last) { return .More }
+        rec.seq.push_bytes(data[s..trim_end(data, s, e)])
+    }
+    let plus = at + 1
+    let plus_end = std.bytes.next_line(data, mut at)
+    if cut_short(data, at, last) { return .More }
+    let again = data[plus..trim_end(data, plus, plus_end)]
+    if again.len() > 0 && again != rec.name.view_of() && again != rec.id() {
+        fail Bad { record: n, why: "the name after '+' is not the name after '@'" }
+    }
+    while rec.qual.len() < rec.seq.len() {
+        if at >= data.len() {
+            if !last { return .More }
+            fail Bad { record: n, why: "sequence and quality lengths differ" }
         }
-        if rec.qual.len() != rec.seq.len() { fail Bad { record: n, why: "sequence and quality lengths differ" } }
+        let s = at
+        let e = std.bytes.next_line(data, mut at)
+        if cut_short(data, at, last) { return .More }
+        rec.qual.push_bytes(data[s..trim_end(data, s, e)])
+    }
+    if rec.qual.len() != rec.seq.len() { fail Bad { record: n, why: "sequence and quality lengths differ" } }
+    if !visible(rec.seq) { fail Bad { record: n, why: "the sequence holds a byte that is not a letter" } }
+    if !visible(rec.qual) { fail Bad { record: n, why: "a quality is outside '!' to '~'" } }
+    cur.at = at
+    cur.count = n
+    .Got
+}
+
+/// The sequence lines of a FASTA record, up to the next '>' or the end.
+fn sequence(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fails { Bad } {
+    let at = cur.at
+    while at < data.len() && data[at] != '>' {
+        let s = at
+        let e = std.bytes.next_line(data, mut at)
+        if cut_short(data, at, last) {
+            cur.at = s
+            return .More
+        }
+        rec.seq.push_bytes(data[s..trim_end(data, s, e)])
     }
     cur.at = at
-    true
+    if at >= data.len() && !last { return .More }
+    cur.inside = false
+    tidy(cur.count, mut rec.seq)?
+    .Got
 }
 
 /// Appends `seq` as FASTA, wrapped at `width` letters (0 means one line).

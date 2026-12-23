@@ -62,10 +62,15 @@ fn residue_index(b: u8) -> u64 {
     22
 }
 
-/// Each residue as its row number in `BLOSUM62`. Letters the matrix lacks count as `X`.
-fn classes(seq: [u8]) -> Vec<u8> {
+/// The row number in `BLOSUM62` of every byte. Letters the matrix lacks count as `X`.
+pub fn class_table() -> [u8; 256] {
     let table: [u8; 256] = [0; 256]
     for i in 0..256u64 { table[i] = residue_index(i.to_u8()).to_u8() }
+    table
+}
+
+/// Each residue as its row number, by [[class_table]].
+pub fn classes(seq: [u8], table: [u8; 256]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(seq.len())
     for b in seq { out.push(table[b.to_u64()]) }
     out
@@ -95,8 +100,9 @@ pub fn align(query: [u8], target: [u8], o: Options) -> Alignment fails { TooBig 
     if cells > MAX_CELLS { fail TooBig { cells } }
     let q = upper(query)
     let t = upper(target)
-    let qc = classes(query)
-    let tc = classes(target)
+    let table = class_table()
+    let qc = classes(query, table)
+    let tc = classes(target, table)
     let local = o.mode == .Local
     let first = o.open + o.extend
     let trace: Vec<u8> = std.bytes.Bytes.zeroed(cells).into_vec()
