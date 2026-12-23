@@ -1,10 +1,13 @@
 /// Finds antibody and T cell receptor domains in proteins and numbers their residues.
 namespace gyrase.antibody
 
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Wanted { Imgt, Chothia, Kabat, Martin, Aho, All }
+
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(short: "s", help: "imgt, chothia, kabat, martin, aho, or all", default: "imgt")
-    scheme: str,
+    @cli.Command(short: "s", help: "Numbering scheme. T cell receptors only have imgt and aho", default: "imgt")
+    scheme: Wanted,
     @cli.Command(short: "l", help: "One line for each residue instead of one for each domain")
     long: bool,
     @cli.Command(help: "Place unmutated V segments exactly as their germline gene is, IMGT only")
@@ -71,7 +74,10 @@ fn write_record(db: Database, table: Option<VTable>, id: [u8], seq: [u8], scheme
         for s in schemes {
             let start = if s == .Imgt { first } else { d.start }
             let other: Option<Vec<Label>> = if s == .Imgt { .Some([]) } else { number(d, s, seq.len()) }
-            let .Some(own) = other else { continue }
+            // Chothia, Kabat and Martin are about antibodies, so a T cell receptor has a line but no numbers.
+            let named = other is .Some(_)
+            let own: Vec<Label> = if other is .Some(found) { found.clone() } else { [] }
+            if !named && schemes.len() > 1 { continue }
             let labels = if s == .Imgt { imgt_labels.view_of() } else { own.view_of() }
             let domain = seq[start..start + labels.len()]
             if long {
@@ -90,7 +96,8 @@ fn write_record(db: Database, table: Option<VTable>, id: [u8], seq: [u8], scheme
             out.push_bytes(id)
             out.push_byte('\t')
             out.push_byte(d.chain)
-            out.push_str("\t${species(d.id)}\t${start + 1}\t${start + labels.len()}")
+            let last = if named { start + labels.len() } else { first + imgt_labels.len() }
+            out.push_str("\t${species(d.id)}\t${(if named { start } else { first }) + 1}\t$last")
             // The loops are always the ones IMGT defines, whatever the numbering.
             let whole = seq[first..first + imgt_labels.len()]
             write_loop(imgt_labels, whole, 27, 38, mut out)
@@ -102,7 +109,7 @@ fn write_record(db: Database, table: Option<VTable>, id: [u8], seq: [u8], scheme
                 write_position(labels[i], mut out)
                 out.push_byte(domain[i])
             }
-            out.push_byte('\n')
+            out.push_str(if named { "\n" } else { "-\n" })
         }
     }
     if count == 0 && !long { out.push_bytes(id); out.push_str("\t-\t-\t0\t0\t-\t-\t-\t-\t-\n") }
@@ -113,8 +120,11 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     let schemes: Vec<Scheme> = []
-    for s in [Scheme.Imgt, .Chothia, .Kabat, .Martin, .Aho] { if a.scheme == "all" || a.scheme == title(s) { schemes.push(s) } }
-    if schemes.is_empty() { fail gyrase.command.Refused { why: "--scheme must be imgt, chothia, kabat, martin, aho or all" } }
+    match a.scheme {
+        .Imgt => schemes.push(.Imgt), .Chothia => schemes.push(.Chothia), .Kabat => schemes.push(.Kabat),
+        .Martin => schemes.push(.Martin), .Aho => schemes.push(.Aho),
+        .All => for s in [Scheme.Imgt, .Chothia, .Kabat, .Martin, .Aho] { schemes.push(s) },
+    }
     let db = try { profiles()? } catch { std.Malformed { .. } => fail gyrase.command.Refused { why: "the built-in profiles are damaged" } }
     let table: Option<VTable> = .None
     if a.germline {

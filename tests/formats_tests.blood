@@ -1,0 +1,83 @@
+namespace gyrase.formats
+
+fn text(a: gyrase.prune.Alignment) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..a.len() { out.push_bytes(a.name(i)); out.push_byte('='); out.push_bytes(a.row(i)); out.push_byte(' ') }
+    out.into_str_lossy()
+}
+
+/// The names and rows of a file, or what is wrong with it.
+fn seen(data: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: [u8] = data
+    std.sys.Fs.write("/a", bytes.to_vec())?
+    try { text(read("/a")?) } catch { gyrase.stream.Broken { why, .. } => why, _ => ? }
+}
+
+test "every format says what it is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert seen("")? == ""
+        assert seen(">a b\nAC-\n>c\nG.T\n")? == "a b=AC- c=G.T "
+        assert seen("CLUSTAL W (1.83)\n\na  AC- 2\nc  G.T 2\n   *:.\n\na  T 3\nc  - 2\n")? == "a=AC-T c=G.T- "
+        assert seen("MUSCLE (3.8)\r\n\r\na AC\r\nc GT\r\n")? == "a=AC c=GT "
+        assert seen("# STOCKHOLM 1.0\n#=GF ID x\na AC\nc GT\n#=GC RF xx\n\na A\nc C\n//\nd AAAAA\n")? == "a=ACA c=GTC "
+        assert seen("#NEXUS\n[a [nested] comment]\nbegin data;\ndimensions ntax=2 nchar=3;\nformat datatype=dna gap=- missing=?;\nMatrix\n'a ''b' AC[x]-\nc\tG?T;\nend;\n")? == "a 'b=AC- c=G?T "
+    }
+}
+
+test "PHYLIP letters may follow each other or come in blocks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert seen(" 2 4\na ACGT\nc TT--\n")? == "a=ACGT c=TT-- "
+        assert seen("2 4\na AC\nGT\nc TT\n--\n")? == "a=ACGT c=TT-- "
+        assert seen("2 4\na AC\nc TT\n\nGT\n--\n")? == "a=ACGT c=TT-- "
+        assert seen("2 4\na AC\nc TT\n\na GT\nc --\n")? == "a=ACGT c=TT-- "
+        assert seen("2 4\nabcdefghijACGT\nklmnopqrstTT--\n")? == "abcdefghij=ACGT klmnopqrst=TT-- "
+        assert seen("2 12\na ACGT ACGT ACGT\nc TTTT TTTT TTTT\n")? == "a=ACGTACGTACGT c=TTTTTTTTTTTT "
+    }
+}
+
+test "a damaged alignment is refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for bad in ["2 4\na ACGT\n", "2 4\na ACGT\nc ACG\n", "2\na A\n", "2 x\n", "99999999999999999999 1\na A\n", "0 0\nb A\n",
+            "# STOCKHOLM 1.0\na AC\n", "# STOCKHOLM 1.0\na AC\nb A\n//\n", "# STOCKHOLM 1.0\na A C\n//\n",
+            "CLUSTAL\n\na AC\nb A\n", "CLUSTAL\n\na A1\n", "CLUSTAL\n\na\n",
+            "#NEXUS\nmatrix\na AC\n", "#NEXUS\nmatrix\n'a AC\n;\n", "#NEXUS\n[ab\nmatrix\na AC\n;\n", "#NEXUS\nformat matchchar=.;\nmatrix\na AC\nb ..\n;\n",
+            "hello\n", ">a\nAC\n>b\nA\n"] {
+            let why = seen(bad)?
+            assert !why.contains("=") && !why.is_empty()
+        }
+        assert seen("# STOCKHOLM 1.0\n//\n")? == "" && seen("0 0\n")? == ""
+    }
+}
+
+test "what is written reads back the same" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let names: Vec<[u8]> = [b"a", b"b'(c", b"long_name"]
+        for format in [Format.Fasta, .Phylip, .Clustal, .Nexus, .Stockholm] {
+            for width in [1u64, 59, 60, 61, 150] {
+                let out = std.bytes.Bytes.new()
+                let want = std.bytes.Bytes.new()
+                let sheet = Sheet.new(format, names, 60)?
+                sheet.head(width, false, mut out)
+                for i in 0..3u64 {
+                    let line = std.bytes.Bytes.new()
+                    for c in 0..width { line.push_byte(gyrase.align.ALPHABET[(c * (i + 1)) % 20]) }
+                    sheet.row(i, line, mut out)
+                    want.push_bytes(names[i])
+                    want.push_byte('=')
+                    want.push_bytes(line)
+                    want.push_byte(' ')
+                }
+                sheet.foot(mut out)
+                assert seen(out.into_str_lossy())? == want.into_str_lossy()
+            }
+        }
+        for format in [Format.Phylip, .Clustal, .Nexus, .Stockholm] {
+            let twice: Vec<[u8]> = [b"a x", b"a y"]
+            let nameless: Vec<[u8]> = [b"", b"b"]
+            for bad in [twice, nameless] {
+                let refused = try { let _ = Sheet.new(format, bad, 60)?; false } catch { gyrase.command.Refused { .. } => true }
+                assert refused
+            }
+        }
+    }
+}

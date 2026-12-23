@@ -4,23 +4,26 @@ namespace gyrase.umi
 
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(short: "I", help: "Coordinate sorted BAM with _UMI read names")
+    @cli.Command(short: "I", help: "BAM file, sorted by position, with the UMI after the last _ of each read name")
     input: str,
-    @cli.Command(short: "S", help: "Destination BAM")
+    @cli.Command(short: "S", help: "BAM file to write")
     output: str,
-    @cli.Command(default: "directional", help: "directional, unique, percentile, adjacency or cluster")
-    method: str,
-    @cli.Command(help: "Include signed TLEN in grouping and emit matching mates")
+    @cli.Command(default: "directional", help: "How to tell barcodes from read errors")
+    method: gyrase.umi.network.Method,
+    @cli.Command(help: "Group read pairs by the length of the fragment too, and keep both reads of a pair")
     paired: bool,
-    @cli.Command(help: "Group pairs without regard to TLEN")
+    @cli.Command(help: "With --paired: do not look at the length of the fragment")
     ignore_tlen: bool,
-    @cli.Command(default: "42", help: "Positive 32 bit seed for ties and null sampling")
+    @cli.Command(default: "42", help: "Seed for the choice between equally good reads, at least 1")
     random_seed: u32,
-    @cli.Command(default: "", help: "Prefix for the three UMI-tools tables")
-    output_stats: str,
-    @cli.Command(default: "4", short: "t", help: "BGZF workers, 1 to 4")
+    @cli.Command(help: "Start of the names of three tables about the UMIs, the same as those of UMI-tools")
+    output_stats: Option<str>,
+    @cli.Command(default: "0", short: "t", help: "Processor threads, 4 at most, 0 for 4")
     threads: u64,
 }
+
+/// Mode of the output file, before the user's mask.
+const EVERYBODY: u32 = 438
 
 @derive(Copy, Eq, Hash)
 struct Key { pos: i64, reverse: bool, tlen: i64 }
@@ -44,7 +47,7 @@ fn Scan.flush(mut s: Scan, a: Args, tid: i64, through: i64) fails { gyrase.umi.b
         if key.pos > through { break }
         let .Some(g) = s.groups.remove(key) else { continue }
         let hits = g.select(s.method, s.length)
-        if a.output_stats != "" { s.stats.observe(g, hits, s.length) }
+        if a.output_stats is .Some(_) { s.stats.observe(g, hits, s.length) }
         for hit in hits {
             let id = g.nodes[hit.index].read
             if s.kept == 4294967294 { fail gyrase.umi.bam.Bad { why: "too many retained reads" } }
@@ -85,17 +88,19 @@ fn Scan.accept(mut s: Scan, a: Args, b: [u8], tid: i64, pos: i64) fails { gyrase
     let end = 35 + b[12].to_u64()
     let start = end
     while start > 36 && b[start-1] != '_' { start -= 1 }
-    let code = gyrase.umi.network.encode(b[start..end])?
+    let code = try { gyrase.umi.network.encode(b[start..end])? } catch {
+        gyrase.umi.bam.Bad { why } => fail gyrase.umi.bam.Bad { why: "record ${id + 1}: $why" },
+    }
     if s.length == 0 { s.length = end-start }
-    if s.length != end-start { fail gyrase.umi.bam.Bad { why: "UMI length changed at record ${id+1}" } }
-    if a.output_stats != "" { s.stats.sample(code) }
+    if s.length != end-start { fail gyrase.umi.bam.Bad { why: "record ${id + 1}: the UMI has ${end - start} letters and the ones before have ${s.length}" } }
+    if a.output_stats is .Some(_) { s.stats.sample(code) }
     if a.paired && (flag & 8) != 0 { return }
     let reverse = (flag & 16) != 0
     let five = gyrase.umi.bam.five_prime(b)?
     let anchor = if reverse { pos } else { five }
     // On dense contigs a gap may never arrive. Retire a sorted prefix and check
     // that later clips never cross the additional boundary.
-    if five <= s.frontier { fail gyrase.umi.bam.Bad { why: "excessive soft clip crosses a retired position" } }
+    if five <= s.frontier { fail gyrase.umi.bam.Bad { why: "record ${id + 1}: over 1,000 letters are clipped from the start of the read, too many to group it" } }
     if anchor > s.last+1000 { s.flush(a, tid, anchor-1000)? }
     else if s.groups.len() >= 4096 && pos > s.frontier+8192 {
         s.frontier = pos-1001
@@ -117,7 +122,7 @@ fn decide(a: Args, method: gyrase.umi.network.Method) -> Scan
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
     let fd = std.sys.Fs.open(a.input, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let r = gyrase.umi.bam.Reader.new(a.threads)
+    let r = gyrase.umi.bam.Reader.new(workers(a))
     let _ = r.header(fd)?
     let s = Scan { groups: Map.new<Key,gyrase.umi.network.Group>(), rng: gyrase.umi.random.Mt.new(a.random_seed,true),
         method, stats: gyrase.umi.stats.Stats.new(), length: 0, last: -1, frontier: std.i64.MIN, rank: [], kept: 0,
@@ -161,8 +166,8 @@ fn emit(a: Args, rank: [u32], f: std.sys.AtomicFile)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
     let fd = std.sys.Fs.open(a.input, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let r = gyrase.umi.bam.Reader.new(a.threads)
-    let w = gyrase.umi.bam.Writer.new(a.threads)
+    let r = gyrase.umi.bam.Reader.new(workers(a))
+    let w = gyrase.umi.bam.Writer.new(workers(a))
     let h = r.header(fd)?
     w.write(f, h)?
     let data = std.bytes.Bytes.new()
@@ -189,48 +194,53 @@ fn emit(a: Args, rank: [u32], f: std.sys.AtomicFile)
     w.finish(f)?
 }
 
+fn workers(a: Args) -> u64 { if a.threads == 0 { 4 } else { std.num.min(a.threads, 4) } }
+
 /// The `dedup` command.
 pub fn run(a: Args)
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
-    let method = match a.method {
-        "directional" => gyrase.umi.network.Method.Directional, "adjacency" => gyrase.umi.network.Method.Adjacency,
-        "unique" => gyrase.umi.network.Method.Unique, "percentile" => gyrase.umi.network.Method.Percentile,
-        "cluster" => gyrase.umi.network.Method.Cluster,
-        _ => fail gyrase.umi.bam.Bad { why: "unsupported method: ${a.method}" },
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    if a.random_seed == 0 { fail gyrase.command.Refused { why: "--random-seed must be at least 1" } }
+    if a.input == "-" || a.output == "-" { fail gyrase.command.Refused { why: "dedup reads its input twice, so --input and --output have to be files" } }
+    if a.ignore_tlen && !a.paired { fail gyrase.command.Refused { why: "--ignore-tlen goes with --paired" } }
+    try { deduplicate(a)? } catch {
+        gyrase.umi.bam.Bad { why } => fail gyrase.stream.Broken { path: a.input.clone(), why },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        gyrase.command.Refused { why } => fail gyrase.command.Refused { why },
     }
-    if a.threads < 1 || a.threads > 4 || a.random_seed == 0 { fail gyrase.umi.bam.Bad { why: "expected 1 to 4 threads and a positive seed" } }
-    if a.input == a.output || a.input == "-" || a.output == "-" {
-        fail gyrase.umi.bam.Bad { why: "use separate input and output BAM paths, no pipes" }
-    }
-    if a.ignore_tlen && !a.paired { fail gyrase.umi.bam.Bad { why: "--ignore-tlen requires --paired" } }
+}
+
+fn deduplicate(a: Args)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.umi.bam.Bad, gyrase.command.Refused } {
+    let prefix = (a.output_stats ?? "").clone()
     let info = std.sys.Fs.stat(a.input)?
-    if !(info.kind is .File) { fail gyrase.umi.bam.Bad { why: "input must be a regular BAM file" } }
-    let paths = [a.output.clone(), "${a.output_stats}_edit_distance.tsv",
-        "${a.output_stats}_per_umi.tsv", "${a.output_stats}_per_umi_per_position.tsv"]
+    if !(info.kind is .File) { fail gyrase.umi.bam.Bad { why: "dedup reads its input twice, so it has to be a file" } }
+    let paths = [a.output.clone(), "${prefix}_edit_distance.tsv", "${prefix}_per_umi.tsv", "${prefix}_per_umi_per_position.tsv"]
     for i in 0..paths.len {
-        if i > 0 && a.output_stats == "" { break }
+        if i > 0 && a.output_stats is .None { break }
         if i > 0 && std.path.normalize(paths[i]) == std.path.normalize(a.output) {
-            fail gyrase.umi.bam.Bad { why: "BAM and stats paths collide" }
+            fail gyrase.command.Refused { why: "--output and --output-stats would write the same file" }
         }
         if std.sys.Fs.exists(paths[i])? {
             let dest = std.sys.Fs.stat(paths[i])?
             if (dest.dev == info.dev && dest.inode == info.inode) || !(dest.kind is .File) {
-                fail gyrase.umi.bam.Bad { why: "unsafe output path: ${paths[i]}" }
+                fail gyrase.command.Refused { why: "${paths[i]} is the input or no plain file, so it will not be overwritten" }
             }
         }
     }
-    let s = decide(a, method)?
+    let s = decide(a, a.method)?
     if s.backwards > 0 {
-        std.sys.Stdio.eprintln("gyrase: UMI-tools compatibility omits ${s.backwards} mates on earlier contigs")
+        std.sys.Stdio.eprintln("gyrase: warning: ${a.input}: ${s.backwards} mates on an earlier sequence than their read are left out, as UMI-tools does")
     }
-    let f = std.sys.AtomicFile.create(a.output, 384)?
+    let f = std.sys.AtomicFile.create(a.output, EVERYBODY)?
     try {
         emit(a, s.rank, f)?
         let end = std.sys.Fs.stat(a.input)?
         if end.len != info.len || end.inode != info.inode || end.modified.ns != info.modified.ns {
             fail gyrase.umi.bam.Bad { why: "input changed between passes" }
         }
-        if a.output_stats != "" { s.stats.save(a.output_stats,a.method,a.random_seed,s.length)? }
+        if a.output_stats is .Some(_) { s.stats.save(prefix, a.method.word(), a.random_seed, s.length)? }
     } catch {
         gyrase.umi.bam.Bad { why } => { f.abort(); fail gyrase.umi.bam.Bad { why } },
         std.sys.IoError { kind,path } => { f.abort(); fail std.sys.IoError { kind,path } },

@@ -6,7 +6,9 @@ pub struct Bad { why: str }
 
 const EOF_BLOCK: [u8; 28] = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0\x42\x43\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0"
 const CHUNK: u64 = 60000
+/// Largest record. The header may be longer, because it names every sequence of the genome.
 const LIMIT: u64 = 67108864
+const HEADER: u64 = 1073741824
 
 pub fn word(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
 pub fn signed(b: [u8], at: u64) -> i64 { std.bytes.load_u32_le(b, at).cast_signed().to_i64() }
@@ -43,16 +45,16 @@ fn Reader.fill(mut r: Reader, fd: std.os.Fd, need: u64) -> bool
             let b = r.raw.view_of()
             if b.len() == at { break }
             if b.len() - at < 28 || b[at..at+4] != b"\x1f\x8b\x08\x04" || b[at+10..at+16] != b"\x06\0BC\x02\0" {
-                fail Bad { why: "expected a complete BGZF block" }
+                fail Bad { why: "this is not a BAM file, or it is cut short" }
             }
             let size = std.bytes.load_u16_le(b, at+16).to_u64() + 1
-            if size < 28 || size > b.len() - at { fail Bad { why: "truncated BGZF block" } }
+            if size < 28 || size > b.len() - at { fail Bad { why: "the file is cut short" } }
             r.eof = size == 28 && b[at..at+size] == EOF_BLOCK
             at += size
             cuts.push(at)
         }
         if at == 0 {
-            if !r.eof { fail Bad { why: "missing BGZF end marker" } }
+            if !r.eof { fail Bad { why: "the end marker is missing, so the file is cut short" } }
             return false
         }
         let b = r.raw.view_of()
@@ -74,7 +76,7 @@ fn Reader.fill(mut r: Reader, fd: std.os.Fd, need: u64) -> bool
             (ok, out)
         }
         for (ok, bytes) in parts {
-            if !ok { fail Bad { why: "damaged BGZF data or checksum" } }
+            if !ok { fail Bad { why: "the compressed data is damaged" } }
             r.buf.push_bytes(bytes)
         }
         r.raw.consume(at)
@@ -82,25 +84,26 @@ fn Reader.fill(mut r: Reader, fd: std.os.Fd, need: u64) -> bool
     true
 }
 
-fn Reader.require_bytes(mut r: Reader, fd: std.os.Fd, n: u64)
+fn Reader.require_bytes(mut r: Reader, fd: std.os.Fd, n: u64, most: u64)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
-    if n > LIMIT || !r.fill(fd, n)? { fail Bad { why: "truncated or oversized BAM header or record" } }
+    if n > most { fail Bad { why: "record ${r.id + 1} claims $n bytes, so the file is damaged" } }
+    if !r.fill(fd, n)? { fail Bad { why: "the file ends inside ${if r.id == 0 && r.at == 0 { "the header" } else { "record ${r.id + 1}" }}" } }
 }
 
 /// Returns the original header, including the binary reference dictionary.
 pub fn Reader.header(mut r: Reader, fd: std.os.Fd) -> std.bytes.Bytes
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
-    r.require_bytes(fd, 8)?
-    if r.buf.view_of()[0..4] != b"BAM\x01" { fail Bad { why: "expected BAM magic" } }
+    r.require_bytes(fd, 8, HEADER)?
+    if r.buf.view_of()[0..4] != b"BAM\x01" { fail Bad { why: "this is not a BAM file" } }
     let n = 12 + word(r.buf.view_of(), 4)
-    r.require_bytes(fd, n)?
+    r.require_bytes(fd, n, HEADER)?
     r.refs = word(r.buf.view_of(), n-4)
     for _ in 0..r.refs {
-        r.require_bytes(fd, n+4)?
+        r.require_bytes(fd, n+4, HEADER)?
         let size = word(r.buf.view_of(), n)
         n += 8 + size
-        r.require_bytes(fd, n)?
-        if size < 2 || r.buf.view_of()[n-5] != 0 { fail Bad { why: "bad BAM reference name" } }
+        r.require_bytes(fd, n, HEADER)?
+        if size < 2 || r.buf.view_of()[n-5] != 0 { fail Bad { why: "the header is damaged" } }
     }
     let h = std.bytes.Bytes.new()
     h.push_bytes(r.buf.view_of()[0..n])
@@ -112,12 +115,12 @@ pub fn Reader.header(mut r: Reader, fd: std.os.Fd) -> std.bytes.Bytes
 pub fn Reader.next(mut r: Reader, fd: std.os.Fd) -> (u64, u64)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     if !r.fill(fd, 4)? {
-        if r.buf.len() != 0 { fail Bad { why: "partial BAM record size" } }
+        if r.buf.len() != 0 { fail Bad { why: "the file ends inside record ${r.id + 1}" } }
         return (0, 0)
     }
     let size = 4 + word(r.buf.view_of(), r.at)
-    if size < 37 { fail Bad { why: "short BAM core" } }
-    r.require_bytes(fd, size)?
+    if size < 37 { fail Bad { why: "record ${r.id + 1} is too short, so the file is damaged" } }
+    r.require_bytes(fd, size, LIMIT)?
     let a = r.at
     r.at += size
     r.id += 1
@@ -125,15 +128,15 @@ pub fn Reader.next(mut r: Reader, fd: std.os.Fd) -> (u64, u64)
     let name = b[12].to_u64()
     let seq = word(b, 20)
     if name < 2 || 36 + name + 4 * cigar_count(b) + seq + (seq+1)/2 > size || b[35+name] != 0 {
-        fail Bad { why: "invalid BAM layout at record ${r.id}" }
+        fail Bad { why: "record ${r.id} is damaged" }
     }
     let tid = signed(b, 4)
     let pos = signed(b, 8)
     if tid < -1 || tid >= r.refs.to_i64() || pos < -1 || ((b[18] & 4) == 0 && (tid < 0 || pos < 0)) {
-        fail Bad { why: "invalid coordinate at record ${r.id}" }
+        fail Bad { why: "record ${r.id} has a position that cannot be" }
     }
     if r.id > 1 && ((tid >= 0 && (r.tid < 0 || tid < r.tid)) || (tid == r.tid && pos < r.pos)) {
-        fail Bad { why: "input is not coordinate sorted at record ${r.id}" }
+        fail Bad { why: "record ${r.id} is out of order; sort the file by position first (samtools sort)" }
     }
     r.tid = tid
     r.pos = pos
@@ -145,7 +148,7 @@ fn cigar_count(b: [u8]) -> u64 { std.bytes.load_u16_le(b, 16).to_u64() }
 /// UMI-tools uses the unclipped 5' coordinate, exclusive on the reverse strand.
 pub fn five_prime(b: [u8]) -> i64 fails { Bad } {
     let n = cigar_count(b)
-    if n == 0 { fail Bad { why: "mapped read without CIGAR" } }
+    if n == 0 { fail Bad { why: "a mapped read has no CIGAR" } }
     let p = 36 + b[12].to_u64()
     let pos = signed(b, 8)
     let first = word(b, p)

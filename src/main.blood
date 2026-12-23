@@ -104,7 +104,7 @@ pub enum Command {
 
 fn run(c: Command, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gyrase.gpu.Metal }
-    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.gpu.Unusable, gyrase.command.Refused, gyrase.umi.bam.Bad } {
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.gpu.Unusable, gyrase.command.Refused } {
     match c {
         .Stats { args: a } => stats(a, mut out)?,
         .Revcomp { args: a } => revcomp(a, mut out)?,
@@ -333,7 +333,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         gyrase.stream.Broken { path, why } => complain("$path: $why"),
         gyrase.align.TooBig { cells } => complain("alignment needs $cells cells, over the limit of ${gyrase.align.MAX_CELLS}"),
         gyrase.command.Refused { why } => complain(why),
-        gyrase.umi.bam.Bad { why } => complain(why),
         gyrase.gpu.Unusable { why } => complain(why),
         std.sys.IoError { kind, path } => complain("$path: ${std.text.show(kind)}"),
         u => cli.report(u),

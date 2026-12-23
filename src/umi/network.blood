@@ -1,17 +1,22 @@
 namespace gyrase.umi.network
 
-@derive(Copy, Eq)
+/// How barcodes that differ by one letter are told from read errors.
+@derive(Copy, Eq, cli.Value)
 pub enum Method { Directional, Cluster, Adjacency, Unique, Percentile }
+
+pub fn Method.word(m: Method) -> str {
+    match m { .Directional => "directional", .Cluster => "cluster", .Adjacency => "adjacency", .Unique => "unique", .Percentile => "percentile" }
+}
 
 /// Three bits per base keep N distinct. Numeric order matches byte order for equal lengths.
 pub fn encode(s: [u8]) -> u64 fails { gyrase.umi.bam.Bad } {
-    if s.len() == 0 || s.len() > 21 { fail gyrase.umi.bam.Bad { why: "expected a 1 to 21 base UMI" } }
+    if s.len() == 0 || s.len() > 21 { fail gyrase.umi.bam.Bad { why: "the UMI has to be 1 to 21 letters, after the last _ of the name" } }
     let x = 0u64
     for b in s {
         x <<= 3
         match b {
             'A' => {}, 'C' => x += 1, 'G' => x += 2, 'N' => x += 3, 'T' => x += 4,
-            _ => fail gyrase.umi.bam.Bad { why: "UMI must use ACGNT" },
+            _ => fail gyrase.umi.bam.Bad { why: "the UMI, after the last _ of the name, holds another letter than A, C, G, T and N" },
         }
     }
     x

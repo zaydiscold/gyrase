@@ -7,15 +7,15 @@ namespace gyrase.pairs
 
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(help: "Use EDNAFULL for DNA instead of BLOSUM62 for protein")
+    @cli.Command(help: "Score as DNA, by EDNAFULL instead of BLOSUM62")
     dna: bool,
-    @cli.Command(help: "Print a square percent identity matrix in FASTA order")
+    @cli.Command(help: "Print a square table of the percent identities instead of a list of pairs")
     matrix: bool,
-    @cli.Command(help: "Minimum percent identity, inclusive (up to six decimals)", default: "0")
+    @cli.Command(help: "Leave out pairs under this percent identity", default: "0")
     at_least: str,
-    @cli.Command(short: "t", help: "Worker count, 0 for all cores", default: "0")
+    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
     threads: u64,
-    @cli.Command(positional: true, help: "FASTA file, optionally gzipped, or - for stdin")
+    @cli.Command(positional: true, help: "FASTA file")
     file: str,
 }
 
@@ -46,6 +46,11 @@ pub struct Counts { score: i32, same: u32, paired: u32 }
 /// Columns of an alignment of two sequences with `total` letters together.
 pub fn Counts.columns(x: Counts, total: u64) -> u64 { total - x.paired.to_u64() }
 
+/// Rows of the score tables. The 24 letters of BLOSUM62, then the three it lacks: they score as X, but are other
+/// letters. In DNA the 15 letters of EDNAFULL and U.
+const ROWS: u64 = 27
+const RARE: [u8; 3] = b"JOU"
+
 /// Letters as rows of the score table.
 pub fn encode(seq: [u8], dna: bool) -> Vec<u8> fails { Invalid } {
     let map: [u8; 256] = [255; 256]
@@ -55,6 +60,7 @@ pub fn encode(seq: [u8], dna: bool) -> Vec<u8> fails { Invalid } {
         for i in 0..15u64 { map[BASES[i].to_u64()] = i.to_u8() }
     } else {
         for i in 0..24u64 { map[gyrase.align.ALPHABET[i].to_u64()] = i.to_u8() }
+        for i in 0..3u64 { map[RARE[i].to_u64()] = 24 + i.to_u8() }
     }
     let out = Vec.with_capacity<u8>(seq.len())
     for i in 0..seq.len() {
@@ -73,14 +79,15 @@ pub struct Invalid { at: u64 }
 /// Scores of each letter against each other one, doubled so that half points are whole numbers.
 pub fn table(dna: bool) -> Vec<i16> {
     let out: Vec<i16> = []
-    for a in 0..24u64 {
-        for b in 0..24u64 {
-            let s = if dna && a < 16 && b < 16 {
+    for a in 0..ROWS {
+        for b in 0..ROWS {
+            let s = if dna {
+                if a > 15 || b > 15 { out.push(0); continue }
                 // EDNAFULL scores U as T, but U and T are distinct letters.
                 let i = if a == 15 { 1u64 } else { a }
                 let j = if b == 15 { 1u64 } else { b }
                 DNA[i * 15 + j]
-            } else { gyrase.align.BLOSUM62[a * 24 + b] }
+            } else { gyrase.align.BLOSUM62[(if a < 24 { a } else { 22 }) * 24 + (if b < 24 { b } else { 22 })] }
             out.push((2 * s).to_i16())
         }
     }
@@ -114,7 +121,7 @@ pub fn wide(q: [u8], t: [u8], scores: [i16]) -> Counts {
         let down = GAP
         for i in 0..q.len() {
             let x = diag
-            x.score += scores[q[i].to_u64() * 24 + b.to_u64()].to_i32()
+            x.score += scores[q[i].to_u64() * ROWS + b.to_u64()].to_i32()
             x.paired += 1
             if q[i] == b { x.same += 1 }
             if i + 1 == q.len() && x.score > bottom.score { bottom = x }
@@ -193,13 +200,13 @@ pub fn batch(seqs: [Sequence], qi: u64, ids: [u64], scores: [i16], mut out: Vec<
     let bottom = zero
     let peak = z
     let lane = 0u64
-    let row: [i16; 192] = [0; 192]
+    let row: [i16; 216] = [0; 216]
     let letters: [i16; 8] = [0; 8]
     for j in 0..seqs[ids[ids.len() - 1]].codes.len() {
         for k in lane..ids.len() {
             let b = seqs[ids[k]].codes[j]
             letters[k] = b.to_i16()
-            for a in 0..24u64 { row[8 * a + k] = scores[a * 24 + b.to_u64()] }
+            for a in 0..ROWS { row[8 * a + k] = scores[a * ROWS + b.to_u64()] }
         }
         let bs = std.simd.i16x8.from_array(letters)
         // A free overhang can follow an opposite paid gap. Keep those
@@ -263,15 +270,22 @@ pub fn threshold(s: str) -> u64 fails { gyrase.command.Refused } {
     for i in 0..s.len() {
         let c = s.byte(i)
         if c == '.' && !decimals { decimals = true; continue }
-        if c < '0' || c > '9' || value > FULL { fail gyrase.command.Refused { why: "invalid percentage" } }
+        if c < '0' || c > '9' || value > FULL { fail gyrase.command.Refused { why: "--at-least must be a percentage, such as 90 or 97.5" } }
         digits += 1
         value = value * 10 + (c - '0').to_u64()
         if decimals { places += 1 }
     }
-    if digits == 0 || places > 6 { fail gyrase.command.Refused { why: "expected a percentage with at most six decimals" } }
+    if digits == 0 || places > 6 { fail gyrase.command.Refused { why: "--at-least must be a percentage with at most six decimals" } }
     for _ in places..6u64 { value *= 10 }
-    if value > FULL { fail gyrase.command.Refused { why: "percentage must be in 0..100" } }
+    if value > FULL { fail gyrase.command.Refused { why: "--at-least must be 0 to 100" } }
     value
+}
+
+fn unscored(b: u8, record: u64, at: u64, dna: bool) -> str {
+    let letter = std.text.from_utf8_lossy([b])
+    let what = if b == '-' || b == '.' { ". Take the gaps out: every pair gets its own alignment" }
+        else if dna { ", which is no letter of DNA" } else { ", which is no letter of a protein" }
+    "record $record has '$letter' at position $at$what"
 }
 
 fn read(a: Args) -> Vec<Sequence>
@@ -287,7 +301,7 @@ fn read(a: Args) -> Vec<Sequence>
         if rec.seq.is_empty() || rec.id().len() == 0 { fail gyrase.command.Refused { why: "record $n needs a name and letters" } }
         if rec.seq.len() > 97000000 { fail gyrase.command.Refused { why: "record $n exceeds 97 million letters" } }
         let codes = try { encode(rec.seq, a.dna)? } catch {
-            Invalid { at } => fail gyrase.command.Refused { why: "record $n has an unsupported letter at position $at" },
+            Invalid { at } => fail gyrase.command.Refused { why: unscored(rec.seq.view_of()[at - 1], n, at, a.dna) },
         }
         let id = std.bytes.Bytes.new()
         id.push_bytes(rec.id())
@@ -316,7 +330,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     let cutoff = threshold(a.at_least)?
-    if a.matrix && cutoff > 0 { fail gyrase.command.Refused { why: "use --at-least with the pair list" } }
+    if a.matrix && cutoff > 0 { fail gyrase.command.Refused { why: "--at-least goes with the list of pairs, not with --matrix" } }
     let seqs = read(a)?
     let n = seqs.len()
     let scores = table(a.dna)
@@ -327,7 +341,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
         let y = seqs[j].codes.len()
         if x == y { i.cmp(j) } else { x.cmp(y) }
     }
-    if a.matrix && n > 30000 { fail gyrase.command.Refused { why: "matrix limited to 30000 records" } }
+    if a.matrix && n > 30000 { fail gyrase.command.Refused { why: "--matrix takes at most 30,000 sequences" } }
     let size = if a.matrix { n * (n + 1) / 2 } else { 0 }
     let matrix = Vec.filled<u32>(size, 0)
     if !a.matrix { out.push_str("query\ttarget\tscore\tidentical\tcolumns\tidentity(%)\n") }
@@ -371,9 +385,10 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
             if num < cutoff * cols { continue }
             let pid = (num + cols / 2) / cols
             if a.matrix { matrix[slot(i, j)] = pid.to_u32(); continue }
-            out.push_bytes(seqs[i].id)
+            // The one that comes first in the file comes first here.
+            out.push_bytes(seqs[std.num.min(i, j)].id)
             out.push_byte('\t')
-            out.push_bytes(seqs[j].id)
+            out.push_bytes(seqs[std.num.max(i, j)].id)
             out.push_byte('\t')
             out.push_u64(c.score.to_u64() / 2)
             out.push_str(if c.score % 2 == 0 { ".0\t" } else { ".5\t" })
