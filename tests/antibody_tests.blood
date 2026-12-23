@@ -1,0 +1,72 @@
+namespace gyrase.antibody
+
+test "IMGT alternating gaps and reversed right insertion codes" {
+    assert imgt(105,13,1,0) == plain(105)
+    assert imgt(105,13,2,1) == plain(117)
+    assert imgt(105,13,16,7) == Label { number: 111, insertion: 1 }
+    assert imgt(105,13,16,8) == Label { number: 112, insertion: 2 }
+    assert imgt(105,13,16,9) == Label { number: 112, insertion: 1 }
+    assert imgt(105,13,16,10) == plain(112)
+}
+
+test "TCRs never inherit antibody-only numbering" {
+    let d = Domain { id: 21, chain: 'A', start: 0, states: [23,24,25,26,39,40,41], score: 1 }
+    assert number(d,.Kabat,7).is_none()
+    assert number(d,.Martin,7).is_none()
+    assert number(d,.Chothia,7).is_none()
+    let .Some(labels) = number(d,.Aho,7) else { assert false; return }
+    assert labels.len() == 7
+    assert labels[6] == plain(43)
+}
+
+test "terminal residues survive partial IMGT loops" {
+    let d = Domain { id: 0, chain: 'H', start: 0, states: [102,103,104,105], score: 1 }
+    let .Some(labels) = number(d,.Imgt,4) else { assert false; return }
+    assert labels.len() == 4
+    assert labels[3] == plain(105)
+}
+
+test "the two light-chain CDR1 conventions put extra residues on different sites" {
+    let d = Domain { id: 1, chain: 'K', start: 0, states: [24,25,26,27,28,29,30,34,36,38,39,40], score: 1 }
+    let .Some(k) = number(d,.Kabat,12) else { assert false; return }
+    let .Some(c) = number(d,.Chothia,12) else { assert false; return }
+    assert k[4] == Label { number: 27, insertion: 1 }
+    assert c[7] == Label { number: 30, insertion: 1 }
+}
+
+test "prefix smoothing uses missing states before framework insertions" {
+    let states: Vec<u64> = [8,9,11,12,13,14,15,16,17,18,18,18,19,20,21,22,23]
+    smooth(mut states)
+    assert states[0] == 6 && states[1] == 7 && states[4] == 11 && states[16] == 23
+}
+
+test "all seven chain families have distinct profile names" {
+    assert CHAINS[21] == 'A' && CHAINS[22] == 'B' && CHAINS[23] == 'G' && CHAINS[24] == 'D'
+    assert CHAINS[17] == 'H' && species(17) == "alpaca"
+    assert CHAINS[5] == 'L' && CHAINS[6] == 'K'
+}
+
+test "an exact V prefix restores clipped residues and rejects alternatives" {
+    let seq = std.bytes.Bytes.new()
+    seq.push_byte('C')
+    for _ in 0..79 { seq.push_byte('A') }
+    let key = "HC"
+    for _ in 0..74 { key.push("A") }
+    let full = key.clone()
+    for _ in 0..29 { full.push("-") }
+    let table = v_table(full)?
+    let labels: Vec<Label> = []
+    for j in 0..78u64 { labels.push(plain(j+3)) }
+    let start = 2u64
+    assert restore(table,'H',seq,mut start,mut labels)
+    assert start == 0 && labels.len() == 80 && labels[0] == plain(1)
+    assert labels[75] == plain(105) && labels[79] == plain(117)
+    let other = key.clone()
+    other.push("A")
+    for _ in 0..28 { other.push("-") }
+    full.push("\n")
+    full.push(other)
+    let ambiguous = v_table(full)?
+    assert !restore(ambiguous,'H',seq,mut start,mut labels)
+    assert !restore(table,'K',seq,mut start,mut labels)
+}

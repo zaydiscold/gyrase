@@ -1,0 +1,165 @@
+namespace gyrase.umi.stats
+
+@derive(Copy)
+struct Observation { key: u64, count: u64 }
+
+pub struct Stats {
+    freq: Map<u64,u64>, codes: Vec<u64>, sizes: Vec<u32>, rows: Vec<Observation>,
+    bins: [[u64; 24]; 4], largest: u64,
+}
+
+pub fn Stats.new() -> Stats {
+    Stats { freq: Map.new<u64,u64>(), codes: [], sizes: [], rows: [], bins: [[0u64; 24]; 4], largest: 0 }
+}
+
+pub fn Stats.sample(mut s: Stats, code: u64) {
+    let i = s.freq.ensure(code, 0)
+    if i == s.codes.len() { s.codes.push(code) }
+    let values = s.freq.values_view_mut(); values[i] += 1
+}
+
+/// Sum Hamming distances in O(length * reads). Each new letter differs from all
+/// preceding letters in this column except those in its own bucket.
+fn Stats.distance(mut s: Stats, col: u64, codes: [u64], len: u64) {
+    let n = codes.len()
+    if n < 2 { s.bins[col][0] += 1; return }
+    let counts = [0u64; 168]
+    let total = 0u64
+    for i in 0..n {
+        let x = codes[i]
+        for k in 0..len {
+            let j = 8*k + (x & 7)
+            total += i - counts[j]
+            counts[j] += 1
+            x >>= 3
+        }
+    }
+    let pairs = n * (n-1) / 2
+    s.largest = std.num.max(s.largest, total / pairs + 1)
+    s.bins[col][1 + (total + pairs - 1)/pairs] += 1
+}
+
+pub fn Stats.observe(mut s: Stats, group: gyrase.umi.network.Group, hits: [gyrase.umi.network.Hit], len: u64) {
+    let codes: Vec<u64> = []
+    for a in group.nodes {
+        s.rows.push(Observation { key: a.code << 1, count: a.count })
+        codes.push(a.code)
+    }
+    s.sizes.push(codes.len().to_u32())
+    s.distance(0, codes, len)
+    codes.clear()
+    for h in hits {
+        let code = group.nodes[h.index].code
+        s.rows.push(Observation { key: (code << 1) | 1, count: h.total })
+        codes.push(code)
+    }
+    s.sizes.push(codes.len().to_u32())
+    s.distance(2, codes, len)
+}
+
+/// NumPy choice uses the normalized cumulative distribution in order of first appearance.
+/// Mirror the unused tail discarded by random_read_generator at each refill.
+fn Stats.nulls(mut s: Stats, seed: u32, length: u64) {
+    let total = 0u64
+    for v in s.freq.values_view() { total += v }
+    let cdf: Vec<f64> = []
+    let sum = 0.0
+    for v in s.freq.values_view() {
+        sum += v.to_f64()/total.to_f64()
+        cdf.push(sum)
+    }
+    for x in mut cdf { x = x/sum }
+    let rng = gyrase.umi.random.Mt.new(seed, false)
+    let size = 100000u64
+    let left = size
+    let sample: Vec<u64> = []
+    for i in 0..s.sizes.len() {
+        let n = s.sizes[i].to_u64()
+        if n >= left {
+            for _ in 0..left { let _ = rng.draw() }
+            if n > size { size = 2*n }
+            left = size
+        }
+        left -= n
+        sample.clear()
+        for _ in 0..n {
+            let x = rng.draw()
+            if n == 1 { continue }
+            let lo = 0u64
+            let hi = cdf.len()
+            while lo < hi {
+                let mid = (lo+hi)/2
+                if x < cdf[mid] { hi = mid } else { lo = mid+1 }
+            }
+            sample.push(s.codes[lo])
+        }
+        s.distance(1+2*(i%2), sample, length)
+    }
+}
+
+fn fields(mut buf: std.bytes.Bytes, rows: [Observation]) {
+    let n = rows.len()
+    let median = 0u64
+    if n > 0 { median = (rows[(n-1)/2].count + rows[n/2].count)/2 }
+    let sum = 0u64
+    for r in rows { sum += r.count }
+    for x in [median, n, sum] { buf.push_byte('\t'); buf.push_u64(x) }
+}
+
+pub fn Stats.save(mut s: Stats, prefix: str, method: str, seed: u32, length: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.nulls(seed, length)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("unique\tunique_null\t$method\t${method}_null\tedit_distance\n")
+    for i in 0..(s.largest+2) {
+        for c in 0..4u64 {
+            let col = if method == "unique" && c < 2 { c+2 } else { c }
+            buf.push_u64(s.bins[col][i])
+            buf.push_byte('\t')
+        }
+        if i == 0 { buf.push_str("Single_UMI") } else { buf.push_u64(i-1) }
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write_atomic("${prefix}_edit_distance.tsv", buf)?
+    buf.clear()
+    let hist = Map.new<u64, [u64; 2]>()
+    for r in s.rows {
+        let i = hist.ensure(r.count, [0u64,0])
+        let k = r.key & 1
+        let values = hist.values_view_mut(); values[i][k] += 1
+    }
+    let keys = hist.keys()
+    keys.sort()
+    buf.push_str("counts\tinstances_pre\tinstances_post\n")
+    for x in keys {
+        let pair = hist.get(x) ?? [0u64, 0]
+        buf.push_str("$x\t${pair[0]}\t${pair[1]}\n")
+    }
+    std.sys.Fs.write_atomic("${prefix}_per_umi_per_position.tsv", buf)?
+    buf.clear()
+    s.rows.sort_unstable_by { a,b =>
+        if a.key != b.key { a.key.cmp(b.key) }
+        else { a.count.cmp(b.count) }
+    }
+    buf.push_str("UMI\tmedian_counts_pre\ttimes_observed_pre\ttotal_counts_pre\tmedian_counts_post\ttimes_observed_post\ttotal_counts_post\n")
+    let i = 0u64
+    while i < s.rows.len() {
+        let code = s.rows[i].key >> 1
+        let start = i
+        while i < s.rows.len() && s.rows[i].key == (code << 1) { i += 1 }
+        let mid = i
+        while i < s.rows.len() && s.rows[i].key == ((code << 1) | 1) { i += 1 }
+        buf.push_str(gyrase.umi.network.decode(code, length))
+        fields(mut buf, s.rows[start..mid])
+        fields(mut buf, s.rows[mid..i])
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write_atomic("${prefix}_per_umi.tsv", buf)?
+}
+
+test "column counts and right closed bins" {
+    let s = Stats.new()
+    s.distance(0, [0u64, 1, 9], 2)
+    assert s.bins[0][3] == 1
+    assert s.largest == 2
+}

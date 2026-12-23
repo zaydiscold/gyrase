@@ -1,0 +1,49 @@
+namespace gyrase.pairs_tests
+
+fn seq(s: [u8], dna: bool) -> gyrase.pairs.Sequence fails { gyrase.pairs.Invalid } {
+    gyrase.pairs.Sequence { id: std.bytes.Bytes.new(), codes: gyrase.pairs.encode(s, dna)? }
+}
+
+fn check(q: [u8], t: [u8], dna: bool, score: i32, same: u32, columns: u64) fails { gyrase.pairs.Invalid } {
+    let seqs = [seq(q, dna)?, seq(t, dna)?]
+    let hits: Vec<gyrase.pairs.Hit> = []
+    let scores = gyrase.pairs.table(dna)
+    gyrase.pairs.batch(seqs, 0, [1], scores, mut hits)
+    let c = hits[0].counts
+    assert c == gyrase.pairs.wide(seqs[0].codes, seqs[1].codes, scores)
+    assert c.score == score && c.same == same && c.columns(q.len() + t.len()) == columns
+}
+
+test "overhangs cost nothing but count towards identity" {
+    check(b"W", b"WA", false, 22, 1, 2)?
+    check(b"A", b"W", false, 0, 0, 2)?
+    check(b"A", b"X", false, 0, 0, 1)?
+    check(b"ac", b"GGACT", true, 20, 2, 5)?
+}
+
+test "gap costs 10 for one column and another half point per extension" {
+    check(b"WWWW", b"WWAWW", false, 68, 4, 5)?
+    check(b"WWWW", b"WWAAWW", false, 67, 4, 6)?
+}
+
+test "ambiguity codes use the matrix but identity means the same letter" {
+    check(b"wxbzW", b"WXbZw", false, 58, 5, 5)?
+    check(b"T", b"u", true, 10, 0, 1)?
+    check(b"N", b"N", true, 0, 0, 2)?
+}
+
+test "each lane ends at its own last letter" {
+    let seqs = [seq(b"WA", false)?, seq(b"AA", false)?, seq(b"WA", false)?,
+        seq(b"WAW", false)?, seq(b"AAA", false)?, seq(b"WAQQ", false)?,
+        seq(b"AWQAW", false)?, seq(b"WWWWWW", false)?, seq(b"ZZWAAWW", false)?]
+    let hits: Vec<gyrase.pairs.Hit> = []
+    let scores = gyrase.pairs.table(false)
+    gyrase.pairs.batch(seqs, 0, [1,2,3,4,5,6,7,8], scores, mut hits)
+    assert hits.len() == 8
+    for hit in hits { assert hit.counts == gyrase.pairs.wide(seqs[0].codes, seqs[hit.t].codes, scores) }
+}
+
+test "filter uses the exact fraction before formatting" {
+    assert gyrase.pairs.threshold("90")? == 90000000
+    assert gyrase.pairs.threshold("99.999999")? == 99999999
+}

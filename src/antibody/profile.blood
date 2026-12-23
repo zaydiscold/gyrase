@@ -1,0 +1,438 @@
+/// Local three-state profile alignment. Scores in 1/64 nat. See docs/antibody-data.md.
+namespace gyrase.antibody
+
+const STRIDE: u64 = 129 * 16
+const GROUP: u64 = 28 * STRIDE
+const CHAINS: [u8; 29] = b"HKLHKLKLHKLHKLHKLHHKLABGDABGD"
+
+pub fn species(id: u64) -> str {
+    match id {
+        0 | 1 | 2 | 21 | 22 | 23 | 24 => "human",
+        3 | 4 | 5 | 25 | 26 | 27 | 28 => "mouse",
+        6 | 7 => "rat", 8 | 9 | 10 => "rabbit", 11 | 12 | 13 => "rhesus",
+        14 | 15 | 16 => "pig", 17 => "alpaca", _ => "cow",
+    }
+}
+
+pub struct Database { priv bytes: Vec<u8>, priv odds: Vec<f64> }
+pub fn database(move bytes: Vec<u8>) -> Database fails { std.Malformed } {
+    if bytes.len() != 4 + GROUP * 4 || bytes.view_of()[0..4] != b"ABP2" { fail std.Malformed { at: 0 } }
+    let odds = Vec.with_capacity<f64>(29*28*129)
+    let packed = std.bytes.Bytes.with_capacity(bytes.len())
+    packed.push_str("ABP2")
+    for j in 0..4*28*129*8u64 {
+        let v = cost(bytes,4+j*2)
+        let quant = std.f64.round(v.to_f64()/64.0).to_i32()
+        packed.push_u16_le((quant & 65535).to_u16())
+    }
+    for id in 0..29u64 {
+        for j in 0..28*129u64 {
+            let v = cost(bytes,4+(id/8)*GROUP+(id%8)*2+j*16)
+            if v > 21760 || (j >= 21*129 && v > 0) { fail std.Malformed { at: j } }
+            odds.push(std.f64.exp(v.to_f64()/4096.0))
+        }
+    }
+    Database { bytes: packed.into_vec(), odds }
+}
+
+@derive(Copy)
+struct Cell { m: simd<i16,8>, ins: simd<i16,8>, del: simd<i16,8> }
+
+@inline
+fn add(x: simd<i16,8>, db: [u8], at: u64) -> simd<i16,8> {
+    std.simd.i16x8.sat_add(x, std.simd.i16x8.load(db, at))
+}
+
+@inline
+fn hi(x: simd<i16,8>, y: simd<i16,8>) -> simd<i16,8> { std.simd.i16x8.max(x,y) }
+
+/// One vector lane per profile. The query residue selects the full row of emissions.
+fn screen(db: [u8], seq: [u8], base: u64) -> [i16;8] {
+    let z = std.simd.i16x8.splat(0)
+    let empty = Cell { m: z, ins: z, del: z }
+    let row = [empty;129]
+    let best = z
+    for aa in seq {
+        let emit = base + aa.to_u64() * STRIDE
+        let diag = empty
+        let left = empty
+        for p in 1..129u64 {
+            let up = row[p]
+            let at = base + 21 * STRIDE + (p - 1) * 16
+            let prev = hi(hi(z,add(diag.m,db,at)),hi(add(diag.ins,db,at+3*STRIDE),add(diag.del,db,at+5*STRIDE)))
+            let m = add(prev,db,emit+p*16)
+            let ins = hi(add(up.m,db,at+16+STRIDE),add(up.ins,db,at+16+4*STRIDE))
+            let del = hi(add(left.m,db,at+2*STRIDE),add(left.del,db,at+6*STRIDE))
+            best = hi(best,m)
+            left = Cell { m, ins, del }
+            row[p] = left
+            diag = up
+        }
+    }
+    std.simd.i16x8.to_array(best)
+}
+
+@derive(Copy)
+struct Single { m: i32, ins: i32, del: i32 }
+@inline
+fn cost(db: [u8], at: u64) -> i32 { std.bytes.load_i16_le(db,at).to_i32() }
+
+/// Each position corresponds to one input residue. Repeated states denote insertions.
+pub struct Domain { id: u64, chain: u8, start: u64, states: Vec<u64>, score: i32 }
+
+fn trace(db: [u8], seq: [u8], id: u64, offset: u64) -> Domain {
+    let base = 4 + (id / 8) * GROUP + (id % 8) * 2
+    let empty = Single { m: 0, ins: 0, del: 0 }
+    let row = [empty;129]
+    let marks = std.bytes.Bytes.zeroed(129*seq.len()).into_vec()
+    let score = 0i32
+    let end = 0u64
+    let last = 0u64
+    for i in 1..=seq.len() {
+        let emit = base + seq[i-1].to_u64()*STRIDE
+        let diag = empty
+        let left = empty
+        for p in 1..129u64 {
+            let at = base + 21*STRIDE + (p-1)*16
+            let up = row[p]
+            let flag = 1u8
+            let prev = diag.m + cost(db,at)
+            let im = diag.ins + cost(db,at+3*STRIDE)
+            let dm = diag.del + cost(db,at+5*STRIDE)
+            if im > prev { prev = im; flag = 2 }
+            if dm > prev { prev = dm; flag = 3 }
+            if prev <= 0 { prev = 0; flag = 0 }
+            let m = prev + cost(db,emit+p*16)
+            let ins = up.m + cost(db,at+16+STRIDE)
+            let more = up.ins + cost(db,at+16+4*STRIDE)
+            if more > ins { ins = more; flag = flag | 4 }
+            let del = left.m + cost(db,at+2*STRIDE)
+            let ext = left.del + cost(db,at+6*STRIDE)
+            if ext > del { del = ext; flag = flag | 8 }
+            if m > score { score = m; end = i; last = p }
+            marks[(i-1)*129+p] = flag
+            left = Single { m, ins, del }
+            row[p] = left
+            diag = up
+        }
+    }
+    let path = traceback(marks,end,last)
+    let i = path.start
+    let states = path.states
+    Domain { id, chain: CHAINS[id], start: offset+i, states, score }
+}
+
+@derive(Copy)
+struct Span { lo: u64, hi: u64 }
+
+pub fn domains(db: Database, raw: [u8], threshold: i32) -> Vec<Domain> {
+    let lookup = [20u8;256]
+    let letters: [u8;20] = b"ACDEFGHIKLMNPQRSTVWY"
+    for i in 0..20u64 {
+        lookup[letters[i].to_u64()] = i.to_u8()
+        lookup[letters[i].to_u64()+32] = i.to_u8()
+    }
+    let seq = Vec.with_capacity<u8>(raw.len())
+    for b in raw { seq.push(lookup[b.to_u64()]) }
+    let hits: Vec<Domain> = []
+    let todo: Vec<Span> = []
+    todo.push(Span { lo: 0, hi: seq.len() })
+    while (try todo.pop()).ok() is .Some(span) {
+        if span.hi-span.lo < 30 { continue }
+        let end = std.num.min(span.lo+512,span.hi)
+        let part = seq.view_of()[span.lo..end]
+        let scores_all = [0i32;32]
+        let best = 0i32
+        let id = 0u64
+        for g in 0..4u64 {
+            let scores = screen(db.bytes,part,4+g*GROUP)
+            for k in 0..std.num.min(8u64,29-g*8) {
+                scores_all[g*8+k] = scores[k].to_i32()
+                if scores[k].to_i32() > best { id = g*8+k; best = scores[k].to_i32() }
+            }
+        }
+        if best < threshold || best == 0 {
+            if end < span.hi { todo.push(Span { lo: end-224, hi: span.hi }) }
+            continue
+        }
+        let close = 0u64
+        for k in 0..29u64 { if scores_all[k]+320 >= best { close += 1 } }
+        if close > 1 {
+            let spare = empty_path()
+            let high = -1e10f64
+            for k in 0..29u64 {
+                if scores_all[k]+320 < best { continue }
+                let value = forward(db.odds,part,k,false,mut spare)
+                if value > high { high = value; id = k }
+            }
+        }
+        let h = trace(db.bytes,part,id,span.lo)
+        if h.states.is_empty() { continue }
+        if end < span.hi && h.start >= end-224 {
+            // Split at the candidate boundary, never in the preceding domain.
+            todo.push(Span { lo: h.start, hi: span.hi })
+            todo.push(Span { lo: span.lo, hi: h.start })
+            continue
+        }
+        let from = std.num.max(h.start,span.lo+8)-8
+        let until = std.num.min(h.start+h.states.len()+8,end)
+        let path = empty_path()
+        let _ = forward(db.odds,seq.view_of()[from..until],id,true,mut path)
+        if !path.states.is_empty() {
+            h.start = from+path.start
+            h.states = path.states
+        }
+        todo.push(Span { lo: span.lo, hi: h.start })
+        todo.push(Span { lo: h.start+h.states.len(), hi: span.hi })
+        hits.push(h)
+    }
+    hits.sort_by { a,b => a.start.cmp(b.start) }
+    if !hits.is_empty() {
+        let first = hits[0].states[0]
+        if first <= 5 && first > 1 {
+            // ANARCI's asymmetric N-terminal extension, including partial prefixes.
+            let take = first-1
+            if take > hits[0].start { take = std.num.min(hits[0].start,take-hits[0].start) }
+            let extended: Vec<u64> = []
+            for j in first-take..first { extended.push(j) }
+            extended.append_copy(hits[0].states)
+            hits[0].states = extended
+            hits[0].start -= take
+        }
+        if hits.len() == 1 { rescue(db,seq,mut hits[0]) }
+        let tail = hits.len()-1
+        // The last domain of a fusion may end with a weak J residue.
+        if hits.len() == 1 || hits[tail].start+hits[tail].states.len()+1 == raw.len() {
+            let limit = match hits[tail].id {
+                1 | 4 | 5 | 6 | 7 | 9 | 10 | 12 | 13 | 15 | 16 | 19 | 20 | 22 | 26 => 127u64,
+                _ => 128u64,
+            }
+            let last = hits[tail].states[hits[tail].states.len()-1]
+            if last >= 124 {
+                for j in last+1..limit+1 {
+                    if hits[tail].start + hits[tail].states.len() >= raw.len() { break }
+                    hits[tail].states.push(j)
+                }
+            }
+        }
+    }
+    for hit in mut hits { smooth(mut hit.states) }
+    hits
+}
+
+@derive(Copy)
+struct Weight { m: f64, ins: f64, del: f64 }
+
+/// For close calls, sum competing alignment paths instead of ranking only the best one.
+fn forward(odds: [f64], seq: [u8], id: u64, decode: bool, mut path: Path) -> f64 {
+    let empty = Weight { m: 0.0, ins: 0.0, del: 0.0 }
+    let row = [empty;129]
+    let base = id*28*129
+    let total = 0.0
+    let matrix = Vec.with_capacity<f64>(seq.len()*129)
+    let gaps: Vec<f64> = []
+    let after: Vec<f64> = []
+    let before: Vec<f64> = []
+    let occ = [0.0f64;129]
+    let norm = 0.0
+    occ[1] = 1.0-odds[base+23*129]
+    for p in 1..129u64 {
+        let t = base+21*129+p-1
+        if p > 1 { occ[p] = occ[p-1]*(odds[t]+odds[t+129])+(1.0-occ[p-1])*odds[t+645] }
+        norm += (129-p).to_f64()*occ[p]
+    }
+    let scale = 1.0+2.0/seq.len().to_f64()
+    for aa in seq {
+        if decode { gaps.push(0.0); after.push(total); before.push(0.0) }
+        matrix.push(0.0)
+        let emit = base+aa.to_u64()*129
+        let diag = empty
+        let left = empty
+        for p in 1..129u64 {
+            let up = row[p]
+            let t = base+21*129+p-1
+            let m = (occ[p]+diag.m*odds[t]+diag.ins*odds[t+387]+diag.del*odds[t+645])*odds[emit+p]*scale
+            let ins = (up.m*odds[t+130]+up.ins*odds[t+517])*scale
+            let del = left.m*odds[t+258]+left.del*odds[t+774]
+            if decode { gaps.push(ins) }
+            matrix.push(m)
+            total += m
+            left = Weight { m, ins, del }
+            row[p] = left
+            diag = up
+        }
+    }
+    // Posterior match counts determine how much of the score can be
+    // explained by the domain's amino-acid composition alone.
+    let counts = [0.0f64;129]
+    let freq = [0.0f64;21]
+    let length = 0.0
+    row = [empty;129]
+    let suffix = 0.0
+    let i = seq.len()
+    while i > 0 {
+        i -= 1
+        if decode { before[i] = suffix; after[i] = after[i]/total }
+        let emit_next = if i+1 < seq.len() { base+seq[i+1].to_u64()*129 } else { base }
+        let right = empty
+        let diag = empty
+        let p = 129u64
+        let mass = 0.0
+        while p > 1 {
+            p -= 1
+            let down = row[p]
+            let t = base+21*129+p
+            let next = if p < 128 { diag.m*odds[emit_next+p+1]*scale } else { 0.0 }
+            let m = 1.0+next*odds[t]+down.ins*odds[t+129]*scale+right.del*odds[t+258]
+            let ins = next*odds[t+387]+down.ins*odds[t+516]*scale
+            let del = next*odds[t+645]+right.del*odds[t+774]
+            let posterior = matrix[i*129+p]*m/total
+            if decode {
+                matrix[i*129+p] = posterior
+                gaps[i*129+p] = gaps[i*129+p]*ins/total
+                suffix += occ[p]*odds[base+seq[i].to_u64()*129+p]*scale*m/total
+            }
+            counts[p] += posterior
+            mass += posterior
+            right = Weight { m, ins, del }
+            row[p] = right
+            diag = down
+        }
+        freq[seq[i].to_u64()] += mass
+        length += mass
+    }
+    if decode {
+        path = optimal(matrix,gaps,before,after)
+        return 0.0
+    }
+    let composition = 0.0
+    for a in 0..20u64 {
+        let mix = 0.0
+        for p in 1..129u64 { mix += counts[p]*odds[base+a*129+p] }
+        composition += freq[a]*std.f64.ln(mix/length)
+    }
+    let tau: [f64;29] = [-4.0459, -4.275, -4.2189, -4.211, -4.1537, -4.2537, -4.1241, -4.1161, -4.0946, -4.2557, -4.0734, -4.0651, -4.1096, -4.0083, -3.9208, -4.2202, -3.854, -3.8875, -4.3061, -4.2215, -4.1088, -4.4025, -4.3379, -4.3867, -4.3866, -4.4425, -4.1955, -4.3969, -3.9665]
+    let slope: [f64;29] = [0.71223, 0.71218, 0.71225, 0.7122, 0.71219, 0.71216, 0.71216, 0.71217, 0.71219, 0.71222, 0.71219, 0.71217, 0.71217, 0.71219, 0.71213, 0.71231, 0.71219, 0.71226, 0.71219, 0.71225, 0.71219, 0.71221, 0.71223, 0.71219, 0.71223, 0.71221, 0.71219, 0.71225, 0.71222]
+    slope[id]*(std.f64.ln(total/norm) - std.f64.log1p(std.f64.exp(composition)/256.0) - 0.69314718*tau[id])
+}
+
+/// Try an independent J-tail alignment after a long unaligned stretch.
+fn rescue(db: Database, seq: [u8], mut h: Domain) {
+    if h.start+h.states.len()+30 > seq.len() || h.states[h.states.len()-1] >= 120 { return }
+    let k = 0u64
+    while k < h.states.len() && h.states[k] < 104 { k += 1 }
+    if k == h.states.len() || h.states[k] != 104 { return }
+    let from = h.start+k+1
+    let end = std.num.min(seq.len(),from+160)
+    let best = 800i32
+    let join = 0u64
+    for id in 0..29u64 {
+        if CHAINS[id] != h.chain { continue }
+        let base = 4+(id/8)*GROUP+(id%8)*2
+        for i in from+1..end {
+            if i+10 > end { break }
+            let score = 0i32
+            for j in 0..std.num.min(11u64,end-i) {
+                score += cost(db.bytes,base+seq[i+j].to_u64()*STRIDE+(118+j)*16)
+            }
+            if score > best { best = score; join = i }
+        }
+    }
+    if join == 0 { return }
+    h.states.truncate(k+1)
+    for j in 0..join-from { h.states.push(std.num.min(105+j,117)) }
+    for j in 0..std.num.min(11u64,end-join) { h.states.push(118+j) }
+}
+
+fn smooth(mut states: Vec<u64>) {
+    let missing = states[0]-1
+    let duplicates = 0u64
+    let stop = 1u64
+    while stop < states.len() && states[stop] < 23 {
+        if states[stop] == states[stop-1] { duplicates += 1 }
+        stop += 1
+    }
+    if duplicates > 0 && duplicates <= missing {
+        let unique: Vec<u64> = []
+        for p in states[0]-duplicates..states[0] { unique.push(p) }
+        for j in 0..stop {
+            if j == 0 || states[j] != states[j-1] { unique.push(states[j]) }
+        }
+        for j in 0..stop { states[j] = unique[j] }
+    }
+    for p in [25u64,54,103] {
+        let i = 0u64
+        while i < states.len() && states[i] < p { i += 1 }
+        let at = i
+        while i < states.len() && states[i] <= p+2 { i += 1 }
+        if i-at > 3 {
+            for j in at..i { states[j] = p+std.num.min(j-at,2) }
+        }
+    }
+}
+
+struct Path { start: u64, states: Vec<u64> }
+fn empty_path() -> Path { Path { start: 0, states: [] } }
+
+/// Maximise expected correct assignments, allowing unaligned flanks. Deletions
+/// consume no query letter and therefore collect no posterior reward.
+fn optimal(matches: [f64], gaps: [f64], before: [f64], after: [f64]) -> Path {
+    let empty = Weight { m: -1.0, ins: -1.0, del: -1.0 }
+    let row = [empty;129]
+    let marks = std.bytes.Bytes.zeroed(matches.len()).into_vec()
+    let best = -1.0
+    let lead = 0.0
+    let end = 0u64
+    let last = 0u64
+    for i in 0..before.len() {
+        let diag = empty
+        let left = empty
+        best += after[i]
+        for p in 1..129u64 {
+            let up = row[p]
+            let index = i*129+p
+            let flag = 0u8
+            let prev = lead
+            if diag.m > prev { prev = diag.m; flag = 1 }
+            if diag.ins > prev { prev = diag.ins; flag = 2 }
+            if diag.del > prev { prev = diag.del; flag = 3 }
+            let m = prev+matches[index]
+            if up.ins > up.m { flag = flag | 4 }
+            if left.del > left.m { flag = flag | 8 }
+            let ins = std.num.max(up.m,up.ins)+gaps[index]
+            let del = std.num.max(left.m,left.del)
+            if m > best { best = m; end = i+1; last = p }
+            marks[index] = flag
+            left = Weight { m, ins, del }
+            row[p] = left
+            diag = up
+        }
+        lead += before[i]
+    }
+    traceback(marks,end,last)
+}
+
+fn traceback(marks: [u8], end: u64, last: u64) -> Path {
+    let i = end
+    let p = last
+    let state = 1u8
+    let states: Vec<u64> = []
+    while i > 0 && p > 0 && state != 0 {
+        let f = marks[(i-1)*129+p]
+        if state == 1 {
+            states.push(p)
+            p -= 1
+            i -= 1
+            state = f & 3
+        } else if state == 2 {
+            states.push(p)
+            i -= 1
+            if f & 4 == 0 { state = 1 }
+        } else {
+            p -= 1
+            if f & 8 == 0 { state = 1 }
+        }
+    }
+    states.reverse()
+    Path { start: i, states }
+}

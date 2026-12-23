@@ -1,0 +1,58 @@
+/// Legacy MT19937 streams for Python's random.seed(integer) and NumPy RandomState.
+namespace gyrase.umi.random
+
+pub struct Mt { state: Vec<u32>, at: u64 }
+
+@overflow(wrap)
+pub fn Mt.new(seed: u32, python: bool) -> Mt {
+    let a: Vec<u32> = []
+    a.push(if python { 19650218 } else { seed })
+    for i in 1..624u64 {
+        let x = a[i-1]
+        a.push(1812433253 * (x ^ (x >> 30)) + i.to_u32())
+    }
+    if python {
+        let i = 1u64
+        for k in 0..1247u64 {
+            let x = a[i-1]
+            let y = x ^ (x >> 30)
+            if k < 624 { a[i] = (a[i] ^ (y * 1664525)) + seed }
+            else { a[i] = (a[i] ^ (y * 1566083941)) - i.to_u32() }
+            i += 1
+            if i == 624 { a[0] = a[623]; i = 1 }
+        }
+        a[0] = 0x80000000
+    }
+    Mt { state: a, at: 624 }
+}
+
+fn Mt.next(mut m: Mt) -> u32 {
+    if m.at == 624 {
+        for i in 0..624u64 {
+            let y = (m.state[i] & 0x80000000) | (m.state[(i+1)%624] & 0x7fffffff)
+            let z = m.state[(i+397)%624] ^ (y >> 1)
+            if (y & 1) != 0 { z = z ^ 0x9908b0df }
+            m.state[i] = z
+        }
+        m.at = 0
+    }
+    let x = m.state[m.at]
+    m.at += 1
+    x = x ^ (x >> 11)
+    x = x ^ ((x << 7) & 0x9d2c5680)
+    x = x ^ ((x << 15) & 0xefc60000)
+    x ^ (x >> 18)
+}
+
+pub fn Mt.draw(mut m: Mt) -> f64 {
+    let a = (m.next() >> 5).to_f64()
+    let b = (m.next() >> 6).to_f64()
+    (a * 67108864.0 + b) / 9007199254740992.0
+}
+
+test "seed 42 in Python and NumPy" {
+    let p = Mt.new(42, true)
+    let n = Mt.new(42, false)
+    assert p.draw() == 0.6394267984578837
+    assert n.draw() == 0.3745401188473625
+}

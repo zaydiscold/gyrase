@@ -132,11 +132,4 @@ kernel void search_half(device const uint *letters [[buffer(0)]], device const T
                         uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     search<half>(letters, targets, table, edge, best, job, group, lane);
 }
-
-kernel void search_int(device const uint *letters [[buffer(0)]], device const Target *targets [[buffer(1)]],
-                       device const int4 *table [[buffer(2)]], device int4 *edge [[buffer(3)]],
-                       device int *best [[buffer(4)]], constant Job &job [[buffer(5)]],
-                       uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    search<int>(letters, targets, table, edge, best, job, group, lane);
-}
 """

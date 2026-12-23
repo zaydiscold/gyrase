@@ -1,0 +1,239 @@
+/// Removes copies of the same molecule from sequencing reads, by position and barcode (UMI). The options and
+/// the results are those of `umi_tools dedup`.
+namespace gyrase.umi
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "I", help: "Coordinate sorted BAM with _UMI read names")
+    input: str,
+    @cli.Command(short: "S", help: "Destination BAM")
+    output: str,
+    @cli.Command(default: "directional", help: "directional, unique, percentile, adjacency or cluster")
+    method: str,
+    @cli.Command(help: "Include signed TLEN in grouping and emit matching mates")
+    paired: bool,
+    @cli.Command(help: "Group pairs without regard to TLEN")
+    ignore_tlen: bool,
+    @cli.Command(default: "42", help: "Positive 32 bit seed for ties and null sampling")
+    random_seed: u32,
+    @cli.Command(default: "", help: "Prefix for the three UMI-tools tables")
+    output_stats: str,
+    @cli.Command(default: "4", short: "t", help: "BGZF workers, 1 to 4")
+    threads: u64,
+}
+
+@derive(Copy, Eq, Hash)
+struct Key { pos: i64, reverse: bool, tlen: i64 }
+@derive(Eq, Hash)
+struct Mate { name: str, tid: i64, pos: i64 }
+
+struct Scan {
+    groups: Map<Key,gyrase.umi.network.Group>, rng: gyrase.umi.random.Mt, method: gyrase.umi.network.Method,
+    stats: gyrase.umi.stats.Stats, length: u64, last: i64, frontier: i64, rank: Vec<u32>, kept: u32,
+    names: Map<u64,Mate>, seconds: Map<Mate,u64>, pending: Map<Mate,bool>, backwards: u64,
+}
+
+fn Scan.flush(mut s: Scan, a: Args, tid: i64, through: i64) fails { gyrase.umi.bam.Bad } {
+    let keys = s.groups.keys()
+    keys.sort_by { x,y =>
+        if x.pos != y.pos { x.pos.cmp(y.pos) }
+        else if x.reverse != y.reverse { if x.reverse { .Greater } else { .Less } }
+        else { x.tlen.cmp(y.tlen) }
+    }
+    for key in keys {
+        if key.pos > through { break }
+        let .Some(g) = s.groups.remove(key) else { continue }
+        let hits = g.select(s.method, s.length)
+        if a.output_stats != "" { s.stats.observe(g, hits, s.length) }
+        for hit in hits {
+            let id = g.nodes[hit.index].read
+            if s.kept == 4294967294 { fail gyrase.umi.bam.Bad { why: "too many retained reads" } }
+            s.kept += 1
+            s.rank[id] = s.kept
+            if a.paired {
+                if s.names.remove(id) is .Some(m) {
+                    if m.tid < tid { s.backwards += 1; continue }
+                    if s.seconds.lookup(m) is .Some(j) { s.rank[j] = 4294967295 }
+                    else { s.pending.insert(m, true) }
+                }
+            }
+        }
+        if a.paired {
+            for node in g.nodes { let _ = s.names.remove(node.read) }
+        }
+    }
+}
+
+fn mate(b: [u8], offset: u64) -> Mate {
+    Mate { name: std.text.from_utf8_lossy(b[36..35+b[12].to_u64()]),
+        tid: gyrase.umi.bam.signed(b, offset), pos: gyrase.umi.bam.signed(b, offset+4) }
+}
+
+fn Scan.accept(mut s: Scan, a: Args, b: [u8], tid: i64, pos: i64) fails { gyrase.umi.bam.Bad } {
+    let id = s.rank.len()
+    s.rank.push(0)
+    let flag = b[18]
+    if (flag & 4) != 0 { return }
+    if (flag & 128) != 0 {
+        if a.paired && (flag & 8) == 0 {
+            let m = mate(b, 4)
+            if s.pending.remove(m) is .Some(_) { s.rank[id] = 4294967295 }
+            let _ = s.seconds.ensure(m, id)
+        }
+        return
+    }
+    let end = 35 + b[12].to_u64()
+    let start = end
+    while start > 36 && b[start-1] != '_' { start -= 1 }
+    let code = gyrase.umi.network.encode(b[start..end])?
+    if s.length == 0 { s.length = end-start }
+    if s.length != end-start { fail gyrase.umi.bam.Bad { why: "UMI length changed at record ${id+1}" } }
+    if a.output_stats != "" { s.stats.sample(code) }
+    if a.paired && (flag & 8) != 0 { return }
+    let reverse = (flag & 16) != 0
+    let five = gyrase.umi.bam.five_prime(b)?
+    let anchor = if reverse { pos } else { five }
+    // On dense contigs a gap may never arrive. Retire a sorted prefix and check
+    // that later clips never cross the additional boundary.
+    if five <= s.frontier { fail gyrase.umi.bam.Bad { why: "excessive soft clip crosses a retired position" } }
+    if anchor > s.last+1000 { s.flush(a, tid, anchor-1000)? }
+    else if s.groups.len() >= 4096 && pos > s.frontier+8192 {
+        s.frontier = pos-1001
+        s.flush(a, tid, s.frontier)?
+    }
+    s.last = anchor
+    let tlen = if a.paired && !a.ignore_tlen { gyrase.umi.bam.signed(b, 32) } else { 0i64 }
+    let key = Key { pos: five, reverse, tlen }
+    let i = s.groups.ensure(key, gyrase.umi.network.Group.new())
+    let groups = s.groups.values_view_mut()
+    let previous = groups[i].add(code, id, b[13], mut s.rng)
+    if a.paired && previous != id {
+        let _ = s.names.remove(previous)
+        s.names.insert(id, mate(b, 24))
+    }
+}
+
+fn decide(a: Args, method: gyrase.umi.network.Method) -> Scan
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
+    let fd = std.sys.Fs.open(a.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = gyrase.umi.bam.Reader.new(a.threads)
+    let _ = r.header(fd)?
+    let s = Scan { groups: Map.new<Key,gyrase.umi.network.Group>(), rng: gyrase.umi.random.Mt.new(a.random_seed,true),
+        method, stats: gyrase.umi.stats.Stats.new(), length: 0, last: -1, frontier: std.i64.MIN, rank: [], kept: 0,
+        names: Map.new<u64,Mate>(), seconds: Map.new<Mate,u64>(), pending: Map.new<Mate,bool>(), backwards: 0 }
+    let tid = -1i64
+    loop {
+        let (at,n) = r.next(fd)?
+        if n == 0 { break }
+        if r.tid != tid {
+            s.flush(a, tid, std.i64.MAX)?
+            s.seconds.clear()
+            tid = r.tid
+            s.last = -1
+            s.frontier = std.i64.MIN
+        }
+        s.accept(a, r.buf.view_of()[at..at+n], tid, r.pos)?
+    }
+    s.flush(a, tid, std.i64.MAX)?
+    s
+}
+
+/// samtools sorts coordinate ties by strand, then by encounter order in the unsorted output.
+/// All read ones on a reference are written before its mates.
+@derive(Copy)
+struct Row { reverse: bool, rank: u32, at: u64, size: u64 }
+
+fn drain(mut rows: Vec<Row>, mut data: std.bytes.Bytes, mut w: gyrase.umi.bam.Writer, f: std.sys.AtomicFile)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if rows.len() > 1 {
+        rows.sort_by { x,y =>
+            if x.reverse != y.reverse { if x.reverse { .Greater } else { .Less } }
+            else if x.rank != y.rank { x.rank.cmp(y.rank) } else { x.at.cmp(y.at) }
+        }
+    }
+    for x in rows { w.write(f, data.view_of()[x.at..x.at+x.size])? }
+    rows.clear()
+    data.clear()
+}
+
+fn emit(a: Args, rank: [u32], f: std.sys.AtomicFile)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
+    let fd = std.sys.Fs.open(a.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = gyrase.umi.bam.Reader.new(a.threads)
+    let w = gyrase.umi.bam.Writer.new(a.threads)
+    let h = r.header(fd)?
+    w.write(f, h)?
+    let data = std.bytes.Bytes.new()
+    let rows: Vec<Row> = []
+    let tid = -1i64
+    let pos = -1i64
+    loop {
+        let (at,n) = r.next(fd)?
+        if n == 0 { break }
+        if r.id > rank.len() { fail gyrase.umi.bam.Bad { why: "input changed between passes" } }
+        let order = rank[r.id-1]
+        if order == 0 { continue }
+        if r.tid != tid || r.pos != pos {
+            drain(mut rows, mut data, mut w, f)?
+            tid = r.tid
+            pos = r.pos
+        }
+        let b = r.buf.view_of()[at..at+n]
+        rows.push(Row { rank: order, reverse: (b[18] & 16) != 0, at: data.len(), size: n })
+        data.push_bytes(b)
+    }
+    if r.id != rank.len() { fail gyrase.umi.bam.Bad { why: "input changed between passes" } }
+    drain(mut rows, mut data, mut w, f)?
+    w.finish(f)?
+}
+
+/// The `dedup` command.
+pub fn run(a: Args)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, gyrase.umi.bam.Bad } {
+    let method = match a.method {
+        "directional" => gyrase.umi.network.Method.Directional, "adjacency" => gyrase.umi.network.Method.Adjacency,
+        "unique" => gyrase.umi.network.Method.Unique, "percentile" => gyrase.umi.network.Method.Percentile,
+        "cluster" => gyrase.umi.network.Method.Cluster,
+        _ => fail gyrase.umi.bam.Bad { why: "unsupported method: ${a.method}" },
+    }
+    if a.threads < 1 || a.threads > 4 || a.random_seed == 0 { fail gyrase.umi.bam.Bad { why: "expected 1 to 4 threads and a positive seed" } }
+    if a.input == a.output || a.input == "-" || a.output == "-" {
+        fail gyrase.umi.bam.Bad { why: "use separate input and output BAM paths, no pipes" }
+    }
+    if a.ignore_tlen && !a.paired { fail gyrase.umi.bam.Bad { why: "--ignore-tlen requires --paired" } }
+    let info = std.sys.Fs.stat(a.input)?
+    if !(info.kind is .File) { fail gyrase.umi.bam.Bad { why: "input must be a regular BAM file" } }
+    let paths = [a.output.clone(), "${a.output_stats}_edit_distance.tsv",
+        "${a.output_stats}_per_umi.tsv", "${a.output_stats}_per_umi_per_position.tsv"]
+    for i in 0..paths.len {
+        if i > 0 && a.output_stats == "" { break }
+        if i > 0 && std.path.normalize(paths[i]) == std.path.normalize(a.output) {
+            fail gyrase.umi.bam.Bad { why: "BAM and stats paths collide" }
+        }
+        if std.sys.Fs.exists(paths[i])? {
+            let dest = std.sys.Fs.stat(paths[i])?
+            if (dest.dev == info.dev && dest.inode == info.inode) || !(dest.kind is .File) {
+                fail gyrase.umi.bam.Bad { why: "unsafe output path: ${paths[i]}" }
+            }
+        }
+    }
+    let s = decide(a, method)?
+    if s.backwards > 0 {
+        std.sys.Stdio.eprintln("gyrase: UMI-tools compatibility omits ${s.backwards} mates on earlier contigs")
+    }
+    let f = std.sys.AtomicFile.create(a.output, 384)?
+    try {
+        emit(a, s.rank, f)?
+        let end = std.sys.Fs.stat(a.input)?
+        if end.len != info.len || end.inode != info.inode || end.modified.ns != info.modified.ns {
+            fail gyrase.umi.bam.Bad { why: "input changed between passes" }
+        }
+        if a.output_stats != "" { s.stats.save(a.output_stats,a.method,a.random_seed,s.length)? }
+    } catch {
+        gyrase.umi.bam.Bad { why } => { f.abort(); fail gyrase.umi.bam.Bad { why } },
+        std.sys.IoError { kind,path } => { f.abort(); fail std.sys.IoError { kind,path } },
+    }
+    f.commit()?
+}

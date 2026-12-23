@@ -1,0 +1,59 @@
+/// Optional exact IMGT V coordinates. Attribution in docs/antibody-data.md.
+namespace gyrase.antibody
+
+pub struct VTable { priv rows: Map<str,Vec<u64>> }
+
+pub fn v_table(data: str) -> VTable fails { std.Malformed } {
+    let rows: Map<str,Vec<u64>> = []
+    for line in data.lines() {
+        if line.len() != 105 { fail std.Malformed { at: 0 } }
+        let key = std.bytes.Bytes.new()
+        key.push_byte(line.byte(0))
+        let labels: Vec<u64> = []
+        for i in 1..105u64 {
+            let b = line.byte(i)
+            if b == '-' { continue }
+            if b < 'A' || b > 'Z' { fail std.Malformed { at: i } }
+            key.push_byte(b)
+            labels.push(i)
+        }
+        if labels.len() < 75 || rows.contains_bytes(key) { fail std.Malformed { at: 0 } }
+        rows.insert(key.to_str()?,labels)
+    }
+    VTable { rows }
+}
+
+/// Only restore a unique chain-matched prefix. Preserve framework 4 and
+/// re-centre CDR3 between its newly established boundaries.
+pub fn restore(table: VTable, chain: u8, seq: [u8], mut start: u64, mut labels: Vec<Label>) -> bool {
+    let found: Vec<u64> = []
+    let offset = start
+    let end = start+labels.len()
+    let join = 0u64
+    while join < labels.len() && labels[join].number < 118 { join += 1 }
+    let earliest = if start <= 4 { 0u64 } else { start }
+    for pos in earliest..=start {
+        let key = std.bytes.Bytes.new()
+        key.push_byte(chain)
+        for i in pos..std.num.min(pos+104,start+join) {
+            let b = seq[i]
+            key.push_byte(if b >= 'a' && b <= 'z' { b-32 } else { b })
+            if i-pos >= 74 {
+                if table.rows.lookup_bytes(key) is .Some(row) {
+                    if !found.is_empty() { return false }
+                    found = row
+                    offset = pos
+                }
+            }
+        }
+    }
+    if found.is_empty() { return false }
+    let out = Vec.with_capacity<Label>(end-offset)
+    for p in found { out.push(plain(p)) }
+    let n = start+join-offset-found.len()
+    for j in 0..n { out.push(imgt(105,13,n,j)) }
+    for j in join..labels.len() { out.push(labels[j]) }
+    labels = out
+    start = offset
+    true
+}

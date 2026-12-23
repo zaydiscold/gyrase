@@ -1,0 +1,166 @@
+/// Finds antibody and T cell receptor domains in proteins and numbers their residues.
+namespace gyrase.antibody
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "s", help: "imgt, chothia, kabat, martin, aho, or all", default: "imgt")
+    scheme: str,
+    @cli.Command(short: "l", help: "One line for each residue instead of one for each domain")
+    long: bool,
+    @cli.Command(help: "Place unmutated V segments exactly as their germline gene is, IMGT only")
+    germline: bool,
+    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
+    threads: u64,
+    @cli.Command(positional: true, help: "Protein FASTA file")
+    file: str,
+}
+
+/// Lowest score of a domain, in 1/64 nat.
+const FLOOR: i32 = 4200
+/// Records that are numbered together before anything is printed.
+const BATCH: u64 = 2048
+
+fn title(s: Scheme) -> str {
+    match s { .Imgt => "imgt", .Chothia => "chothia", .Kabat => "kabat", .Martin => "martin", .Aho => "aho" }
+}
+
+/// The bytes behind a table in data.blood.
+fn unpack(text: str) -> Vec<u8> fails { std.Malformed } {
+    let value: [u8; 256] = [255; 256]
+    let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for i in 0..64u64 { value[letters[i].to_u64()] = i.to_u8() }
+    let zipped = Vec.with_capacity<u8>(text.len() * 3 / 4)
+    let word = 0u32
+    let bits = 0u32
+    for i in 0..text.len() {
+        let v = value[text.byte(i).to_u64()]
+        if v == 255 { continue }   // line ends and padding
+        word = ((word << 6) | v.to_u32()) & 16777215
+        bits += 6
+        if bits >= 8 { bits -= 8; zipped.push(((word >> bits) & 255).to_u8()) }
+    }
+    try { std.compress.gzip.decompress(zipped, 1048576)? } catch { _ => fail std.Malformed { at: 0 } }
+}
+
+/// The profiles that come with the program.
+pub fn profiles() -> Database fails { std.Malformed } { database(unpack(PROFILES)?)? }
+
+/// The germline V segments that come with the program.
+pub fn segments() -> VTable fails { std.Malformed } { v_table(std.text.from_utf8_lossy(unpack(V_SEGMENTS)?))? }
+
+fn write_position(p: Label, mut out: std.bytes.Bytes) {
+    out.push_u64(p.number)
+    if p.insertion > 0 { for _ in 0..(p.insertion + 25) / 26 { out.push_byte(65 + ((p.insertion - 1) % 26).to_u8()) } }
+}
+
+/// The residues at IMGT positions `from` to `to`, or a dash.
+fn write_loop(labels: [Label], domain: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('\t')
+    let before = out.len()
+    for i in 0..labels.len() { if labels[i].number >= from && labels[i].number <= to { out.push_byte(domain[i]) } }
+    if out.len() == before { out.push_byte('-') }
+}
+
+fn write_record(db: Database, table: Option<VTable>, id: [u8], seq: [u8], schemes: [Scheme], long: bool, mut out: std.bytes.Bytes) {
+    let count = 0u64
+    for d in domains(db, seq, FLOOR) {
+        count += 1
+        let first = d.start
+        let .Some(imgt_labels) = number(d, .Imgt, seq.len()) else { continue }
+        if table is .Some(t) { let _ = restore(t, d.chain, seq, mut first, mut imgt_labels) }
+        for s in schemes {
+            let start = if s == .Imgt { first } else { d.start }
+            let other: Option<Vec<Label>> = if s == .Imgt { .Some([]) } else { number(d, s, seq.len()) }
+            let .Some(own) = other else { continue }
+            let labels = if s == .Imgt { imgt_labels.view_of() } else { own.view_of() }
+            let domain = seq[start..start + labels.len()]
+            if long {
+                for i in 0..labels.len() {
+                    out.push_bytes(id)
+                    out.push_str("\t$count\t")
+                    out.push_byte(d.chain)
+                    out.push_str("\t${title(s)}\t")
+                    write_position(labels[i], mut out)
+                    out.push_byte('\t')
+                    out.push_byte(domain[i])
+                    out.push_byte('\n')
+                }
+                continue
+            }
+            out.push_bytes(id)
+            out.push_byte('\t')
+            out.push_byte(d.chain)
+            out.push_str("\t${species(d.id)}\t${start + 1}\t${start + labels.len()}")
+            // The loops are always the ones IMGT defines, whatever the numbering.
+            let whole = seq[first..first + imgt_labels.len()]
+            write_loop(imgt_labels, whole, 27, 38, mut out)
+            write_loop(imgt_labels, whole, 56, 65, mut out)
+            write_loop(imgt_labels, whole, 105, 117, mut out)
+            out.push_str("\t${title(s)}\t")
+            for i in 0..labels.len() {
+                if i > 0 { out.push_byte(',') }
+                write_position(labels[i], mut out)
+                out.push_byte(domain[i])
+            }
+            out.push_byte('\n')
+        }
+    }
+    if count == 0 && !long { out.push_bytes(id); out.push_str("\t-\t-\t0\t0\t-\t-\t-\t-\t-\n") }
+}
+
+/// The `antibody` command.
+pub fn run(a: Args, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    let schemes: Vec<Scheme> = []
+    for s in [Scheme.Imgt, .Chothia, .Kabat, .Martin, .Aho] { if a.scheme == "all" || a.scheme == title(s) { schemes.push(s) } }
+    if schemes.is_empty() { fail gyrase.command.Refused { why: "--scheme must be imgt, chothia, kabat, martin, aho or all" } }
+    let db = try { profiles()? } catch { std.Malformed { .. } => fail gyrase.command.Refused { why: "the built-in profiles are damaged" } }
+    let table: Option<VTable> = .None
+    if a.germline {
+        table = try { .Some(segments()?) } catch { std.Malformed { .. } => fail gyrase.command.Refused { why: "the built-in V segments are damaged" } }
+    }
+    let input = gyrase.stream.Input.open(a.file)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, a.file)?
+    out.push_str(if a.long { "id\tdomain\tchain\tscheme\tposition\tresidue\n" }
+        else { "id\tchain\tspecies\tstart\tend\tcdr1\tcdr2\tcdr3\tscheme\tnumbering\n" })
+    let rec = gyrase.fastx.Record.new()
+    let more = true
+    while more {
+        let ids: Vec<std.bytes.Bytes> = []
+        let seqs: Vec<std.bytes.Bytes> = []
+        while ids.len() < BATCH {
+            more = reader.next(input, mut rec)?
+            if !more { break }
+            let id = std.bytes.Bytes.new()
+            id.push_bytes(rec.id())
+            let seq = std.bytes.Bytes.new()
+            seq.push_bytes(rec.seq)
+            ids.push(id)
+            seqs.push(seq)
+        }
+        let groups: Vec<u64> = []
+        for g in 0..(ids.len() + 15) / 16 { groups.push(g) }
+        let next = std.sync.Atomic.new(0u64)
+        let crew = gyrase.search.crew(gyrase.command.threads(a.threads), groups.len())
+        let parts = std.tasks.par_map_dynamic(crew, 1) { _ =>
+            let mine: Vec<(u64, std.bytes.Bytes)> = []
+            loop {
+                let g = next.fetch_add(1, .Relaxed)
+                if g >= groups.len() { break }
+                let text = std.bytes.Bytes.new()
+                for i in g * 16..std.num.min(g * 16 + 16, ids.len()) {
+                    write_record(db, table, ids[i], seqs[i], schemes, a.long, mut text)
+                }
+                mine.push((g, text))
+            }
+            mine
+        }
+        let ready: Vec<(u64, std.bytes.Bytes)> = []
+        for p in mut parts { ready.append_move(std.mem.replace(mut p, [])) }
+        ready.sort_by { x, y => x.0.cmp(y.0) }
+        for (_, text) in ready { out.push_bytes(text) }
+        if !gyrase.command.flush(mut out)? { return }
+    }
+}

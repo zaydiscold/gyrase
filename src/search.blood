@@ -1,8 +1,11 @@
-/// Exact protein search: the best local alignment score of a query against every sequence of a
-/// library, with BLOSUM62 and gaps that cost 11 + length. Nothing is skipped or estimated.
+/// Exact protein search: the best local alignment scores of a query in a library, with BLOSUM62 and gaps
+/// that cost 11 + length.
 ///
 /// Sixteen targets are scored at once with one byte per cell, by the method of Rognes (2011). The
 /// few that pass 254 are scored again eight at a time in 16 bits, and past 65,534 one at a time.
+///
+/// When only the best hits are wanted, most of that work can be left out without changing the answer. See
+/// [[Hunt]].
 namespace gyrase.search
 
 /// Letters one target may have, so that the highest possible score fits an i32.
@@ -12,15 +15,12 @@ pub const MAX_LETTERS: u64 = 195225786
 const PAD: u8 = 24
 const FIRST: i8 = 12
 
-/// Where one sequence lies in `parts[part]`.
+/// Where one sequence lies in `parts[part]`. Nothing can score more than `most` against it.
 @derive(Copy)
-struct Entry { part: u64, id: u64, id_end: u64, at: u64, letters: u64 }
+struct Entry { part: u64, id: u64, id_end: u64, at: u64, letters: u64, most: i32 }
 
-/// Sequences that were read together. Residues are kept as rows of BLOSUM62.
+/// Sequences that were read together. Residues are kept as rows of BLOSUM62, padded to whole words.
 struct Part { index: u64, entries: Vec<Entry>, ids: std.bytes.Bytes, codes: Vec<u8> }
-
-/// Sixteen targets of similar length side by side: letter `j` of lane `k` is `packed[16 * j + k]`.
-struct Batch { ids: Vec<u64>, packed: Vec<u8> }
 
 @derive(Copy)
 struct Row { lo: simd<u8, 16>, hi: simd<u8, 16> }
@@ -36,7 +36,7 @@ pub struct Library {
     letters: u64,
     priv entries: Vec<Entry>,
     priv parts: Vec<Part>,
-    priv batches: Vec<Batch>,
+    priv order: Vec<u64>,   // every entry, longest first
     priv classes: [u8; 256],
 }
 
@@ -47,7 +47,7 @@ pub struct Hit { entry: u64, score: i32 }
 pub struct TooLong { letters: u64 }
 
 pub fn Library.new() -> Library {
-    Library { letters: 0, entries: [], parts: [], batches: [], classes: gyrase.align.class_table() }
+    Library { letters: 0, entries: [], parts: [], order: [], classes: gyrase.align.class_table() }
 }
 
 pub fn Library.len(l: Library) -> u64 { l.entries.len() }
@@ -63,18 +63,35 @@ pub fn Library.codes(l: Library, entry: u64) -> [u8] {
     l.parts[e.part].codes.view_of()[e.at..e.at + e.letters]
 }
 
+/// The same, padded to whole words.
+pub fn Library.whole_words(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].codes.view_of()[e.at..e.at + (e.letters + 3) / 4 * 4]
+}
+
 pub fn Library.letters_of(l: Library, entry: u64) -> u64 { l.entries[entry].letters }
+
+/// The highest score of each residue against any other. Two spare places keep index checks out of the loops.
+const MOST: [i32; 32] = [
+    4, 5, 6, 6, 9, 5, 5, 6, 8, 4, 4, 5, 5, 6, 7, 4, 5, 11, 7, 4, 4, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+]
 
 fn Part.new(index: u64) -> Part { Part { index, entries: [], ids: std.bytes.Bytes.new(), codes: [] } }
 
 fn Part.add(mut p: Part, id: [u8], seq: [u8], classes: [u8; 256]) fails { TooLong } {
     if seq.len() > MAX_LETTERS { fail TooLong { letters: seq.len() } }
     let at = p.codes.len()
-    p.codes.resize_u8(at + seq.len(), 0)
-    for j in 0..seq.len() { p.codes[at + j] = classes[seq[j].to_u64()] }
+    p.codes.resize_u8(at + (seq.len() + 3) / 4 * 4, PAD)
+    let most = 0i32
+    let codes = p.codes.slice_mut(at, at + seq.len())
+    for j in 0..seq.len() {
+        let c = classes[seq[j].to_u64()]
+        codes[j] = c
+        most += MOST[(c & 31).to_u64()]
+    }
     let from = p.ids.len()
     p.ids.push_bytes(id)
-    p.entries.push(Entry { part: p.index, id: from, id_end: p.ids.len(), at, letters: seq.len() })
+    p.entries.push(Entry { part: p.index, id: from, id_end: p.ids.len(), at, letters: seq.len(), most })
 }
 
 /// Adds one sequence. [[load]] reads a whole file.
@@ -203,28 +220,8 @@ fn fill(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
     got
 }
 
-/// Lays the entries out for the processor. Call it once, after the last `add`.
-pub fn Library.pack(mut l: Library, threads: u64) needs { std.tasks.Tasks } { l.pack_from(0, threads) }
-
-/// The same for entries of at least `shortest` letters only.
-pub fn Library.pack_from(mut l: Library, shortest: u64, threads: u64) needs { std.tasks.Tasks } {
-    let order = l.longest_first(shortest, MAX_LETTERS)
-    let count = (order.len() + 15) / 16
-    let next = std.sync.Atomic.new(0u64)
-    let packed = std.tasks.par_map_dynamic(crew(threads, count), 1) { _ =>
-        let mine: Vec<Batch> = []
-        loop {
-            let i = next.fetch_add(1, .Relaxed)
-            if i >= count { break }
-            mine.push(l.interleave(order.slice(i * 16, std.num.min(i * 16 + 16, order.len()))))
-        }
-        mine
-    }
-    l.batches = Vec.with_capacity<Batch>(count)
-    for mine in mut packed { l.batches.append_move(std.mem.replace(mut mine, [])) }
-    // Longest first, so that no thread starts a long batch at the very end.
-    l.batches.sort_by { a, b => b.packed.len().cmp(a.packed.len()) }
-}
+/// Puts the entries in the order a search wants them. Call it once, after the last `add`.
+pub fn Library.arrange(mut l: Library) { l.order = l.longest_first(0, MAX_LETTERS) }
 
 /// Entries of `shortest` to `longest` letters, longest first, equal lengths in file order.
 pub fn Library.longest_first(l: Library, shortest: u64, longest: u64) -> Vec<u64> {
@@ -250,14 +247,42 @@ pub fn Library.longest_first(l: Library, shortest: u64, longest: u64) -> Vec<u64
     order
 }
 
-/// `ids` run from the longest entry to the shortest.
-fn Library.interleave(l: Library, move ids: Vec<u64>) -> Batch {
-    let packed = Vec.filled<u8>((l.entries[ids[0]].letters + 3) / 4 * 64, PAD)
-    for lane in 0..ids.len() {
-        let codes = l.codes(ids[lane])
-        for j in 0..codes.len() { packed[16 * j + lane] = codes[j] }
+/// Sixteen letters of each of sixteen targets, turned so that each vector holds one position of all of them.
+/// Four rounds swap blocks of 8, 4, 2 and 1 across the diagonal.
+@inline
+fn turn(mut v: [simd<u8, 16>; 16]) {
+    for size in [8u64, 4, 2, 1] {
+        let upper: [u8; 16] = [0; 16]
+        for i in 0..16u64 { if i & size != 0 { upper[i] = 255 } }
+        let high = std.simd.u8x16.load(upper, 0)
+        for i in 0..16u64 {
+            if i & size != 0 { continue }
+            let a = v[i]
+            let b = v[i + size]
+            // Rotating both ways costs nothing extra: the mask drops what wraps around.
+            v[i] = (a & (high ^ std.simd.u8x16.splat(255))) | (std.simd.u8x16.alignr(b, b, (16 - size).to_u32()) & high)
+            v[i + size] = (std.simd.u8x16.alignr(a, a, size.to_u32()) & (high ^ std.simd.u8x16.splat(255))) | (b & high)
+        }
     }
-    Batch { ids, packed }
+}
+
+/// Lays up to sixteen entries side by side: letter `j` of lane `k` is `packed[16 * j + k]`. `ids` run from
+/// the longest entry to the shortest.
+fn Library.interleave(l: Library, ids: [u64], mut packed: Vec<u8>) {
+    let longest = l.entries[ids[0]].letters
+    packed.resize_u8((longest + 15) / 16 * 256, 0)
+    let pad = std.simd.u8x16.splat(PAD)
+    for j in 0..(longest + 15) / 16 {
+        let v: [simd<u8, 16>; 16] = [pad; 16]
+        for k in 0..ids.len() {
+            let codes = l.codes(ids[k])
+            if j * 16 + 16 <= codes.len() { v[k] = std.simd.u8x16.load(codes, j * 16) }
+            else if j * 16 < codes.len() { v[k] = std.simd.u8x16.load_tail(codes, j * 16, PAD) }
+        }
+        turn(mut v)
+        for k in 0..16u64 { std.simd.u8x16.store(v[k], mut packed, j * 256 + k * 16) }
+    }
+    packed.truncate((longest + 3) / 4 * 64)
 }
 
 /// BLOSUM62 as byte tables: row `a` holds the score of `a` against each class of residue.
@@ -271,12 +296,13 @@ fn rows() -> Vec<Row> {
     out
 }
 
-/// The scores of every residue against four rows of sixteen target letters.
-fn profile(table: [Row], block: [u8], mut dst: [u8]) {
+/// The scores of the residues in `used` against four rows of sixteen target letters.
+fn profile(table: [Row], used: [u8], block: [u8], mut dst: [u8]) {
     for k in 0..4u64 {
         let low = std.simd.u8x16.load(block, k * 16)
         let high = std.simd.u8x16.wrapping_sub(low, std.simd.u8x16.splat(16))
-        for a in 0..24u64 {
+        for r in used {
+            let a = r.to_u64()
             let lo = std.simd.u8x16.swizzle(table[a].lo, low)
             let hi = std.simd.u8x16.swizzle(table[a].hi, high)
             std.simd.u8x16.store(lo | hi, mut dst, a * 64 + k * 16)
@@ -300,14 +326,15 @@ fn cell(diag: simd<i8, 16>, pair: simd<i8, 16>, mut across: simd<i8, 16>,
 }
 
 /// The best score of each lane, less 128. 127 means 255 or more.
-fn sweep(query: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
+fn sweep(query: [u8], used: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
     let zero = std.simd.i8x16.splat(-128)
     let best = zero
+    let other = zero   // two running bests, because one would make every cell wait for the last
     let state = Vec.with_capacity<State>(query.len())
     for _ in 0..query.len() { state.push(State { h: zero, gap: zero }) }
     let scores: [u8; 1536] = [0; 1536]
     for block in 0..(packed.len() / 64) {
-        profile(table, packed[block * 64..block * 64 + 64], mut scores)
+        profile(table, used, packed[block * 64..block * 64 + 64], mut scores)
         let v0 = zero
         let v1 = zero
         let v2 = zero
@@ -322,8 +349,8 @@ fn sweep(query: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
             let g = old.gap
             let h0 = cell(d0, std.simd.i8x16.load(scores, a), mut g, mut v0, mut best)
             let h1 = cell(d1, std.simd.i8x16.load(scores, a + 16), mut g, mut v1, mut best)
-            let h2 = cell(d2, std.simd.i8x16.load(scores, a + 32), mut g, mut v2, mut best)
-            let h3 = cell(d3, std.simd.i8x16.load(scores, a + 48), mut g, mut v3, mut best)
+            let h2 = cell(d2, std.simd.i8x16.load(scores, a + 32), mut g, mut v2, mut other)
+            let h3 = cell(d3, std.simd.i8x16.load(scores, a + 48), mut g, mut v3, mut other)
             d0 = old.h
             d1 = h0
             d2 = h1
@@ -331,7 +358,7 @@ fn sweep(query: [u8], packed: [u8], table: [Row]) -> [i8; 16] {
             state[i] = State { h: h3, gap: g }
         }
     }
-    std.simd.i8x16.to_array(best)
+    std.simd.i8x16.to_array(std.simd.i8x16.max(best, other))
 }
 
 /// The same in 16 bits for up to eight lanes of a batch, less 32768. 32767 means 65,535 or more.
@@ -390,50 +417,227 @@ fn single(query: [u8], packed: [u8], lane: u64, letters: u64) -> i32 {
     best
 }
 
-/// Scores one batch.
-fn score(query: [u8], entries: [Entry], b: Batch, table: [Row], mut out: Vec<Hit>) {
-    let small = sweep(query, b.packed, table)
+/// Scores up to sixteen entries that lie side by side in `packed`.
+fn score(query: [u8], used: [u8], entries: [Entry], ids: [u64], packed: [u8], table: [Row], mut out: Vec<Hit>) {
+    let small = sweep(query, used, packed, table)
     let again: Vec<u64> = []
-    for k in 0..b.ids.len() {
-        if small[k] == 127 { again.push(k) } else { out.push(Hit { entry: b.ids[k], score: small[k].to_i32() + 128 }) }
+    for k in 0..ids.len() {
+        if small[k] == 127 { again.push(k) } else { out.push(Hit { entry: ids[k], score: small[k].to_i32() + 128 }) }
     }
     let from = 0u64
     while from < again.len() {
         let lanes = again.slice(from, std.num.min(from + 8, again.len()))
         from += 8
         // Lanes run from the longest target to the shortest.
-        let big = sweep16(query, b.packed, lanes, entries[b.ids[lanes[0]]].letters)
+        let big = sweep16(query, packed, lanes, entries[ids[lanes[0]]].letters)
         for i in 0..lanes.len() {
-            let entry = b.ids[lanes[i]]
+            let entry = ids[lanes[i]]
             let exact = if big[i] == 32767 {
-                single(query, b.packed, lanes[i], entries[entry].letters)
+                single(query, packed, lanes[i], entries[entry].letters)
             } else { big[i].to_i32() + 32768 }
             out.push(Hit { entry, score: exact })
         }
     }
 }
 
-/// The `top` best entries for `query` (0 for all of them), best first, equal scores in file order.
-pub fn Library.search(l: Library, query: [u8], top: u64, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
-    best_first(l.scores(gyrase.align.classes(query, gyrase.align.class_table()), threads), top)
+/// The entries of a longest-first list that nobody has taken yet. The graphics processor takes from the
+/// front, where the long ones are, and the processor from the back, until they meet.
+pub struct Between { priv ends: std.sync.Atomic<u64> }   // first entry left, and in the high half the end
+
+pub fn Between.new(first: u64, end: u64) -> Between { Between { ends: std.sync.Atomic.new((end << 32) | first) } }
+
+/// The first entry left and the end. Both only ever move towards each other.
+pub fn Between.left(b: Between) -> (u64, u64) {
+    let now = b.ends.load(.Relaxed)
+    (now & 4294967295, now >> 32)
 }
 
-/// The score of every packed entry, in no particular order. `query` holds rows of BLOSUM62.
-pub fn Library.scores(l: Library, query: [u8], threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+/// Takes the entries before `until` off the front. False when the back has moved past it meanwhile.
+pub fn Between.take_until(b: Between, until: u64) -> bool {
+    loop {
+        let now = b.ends.load(.Relaxed)
+        if until > now >> 32 { return false }
+        let (_, done) = b.ends.compare_exchange(now, (now >> 32 << 32) | until, .Relaxed, .Relaxed)
+        if done { return true }
+    }
+}
+
+/// Takes up to `count` entries off the front or the back. The two numbers are equal when none are left.
+fn Between.take(b: Between, count: u64, front: bool) -> (u64, u64) {
+    loop {
+        let now = b.ends.load(.Relaxed)
+        let first = now & 4294967295
+        let end = now >> 32
+        let some = std.num.min(count, end - first)
+        let (from, to) = if front { (first, first + some) } else { (end - some, end) }
+        let left = if front { (end << 32) | to } else { (from << 32) | first }
+        let (_, done) = b.ends.compare_exchange(now, left, .Relaxed, .Relaxed)
+        if done { return (from, to) }
+    }
+}
+
+/// Scores entries of `list` until none are left in `b`. `query` holds rows of BLOSUM62.
+pub fn Library.share(l: Library, query: [u8], list: [u64], b: Between, front: bool, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let table = rows()
-    let next = std.sync.Atomic.new(0u64)
-    let found = std.tasks.par_map_dynamic(crew(threads, l.batches.len()), 1) { _ =>
+    let present: [bool; 24] = [false; 24]
+    for r in query { present[r.to_u64()] = true }
+    let used: Vec<u8> = []
+    for r in 0..24u64 { if present[r] { used.push(r.to_u8()) } }
+    let found = std.tasks.par_map_dynamic(crew(threads, (list.len() + 15) / 16), 1) { _ =>
         let mine: Vec<Hit> = []
+        let packed: Vec<u8> = []
         loop {
-            let i = next.fetch_add(1, .Relaxed)
-            if i >= l.batches.len() { break }
-            score(query, l.entries, l.batches[i], table, mut mine)
+            let (from, to) = b.take(16, front)
+            if from == to { break }
+            l.interleave(list[from..to], mut packed)
+            score(query, used, l.entries, list[from..to], packed, table, mut mine)
         }
         mine
     }
-    let hits = Vec.with_capacity<Hit>(l.batches.len() * 16)
+    let hits = Vec.with_capacity<Hit>(list.len())
     for mine in found { hits.append_copy(mine) }
     hits
+}
+
+/// The score of every entry of `list`, which runs from the longest to the shortest, in no particular order.
+pub fn Library.scan(l: Library, query: [u8], list: [u64], threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    // Longest first, so that no thread starts a long batch at the very end.
+    l.share(query, list, Between.new(0, list.len()), true, threads)
+}
+
+/// One query on its way through a library, with proof that nothing it drops could have been a hit.
+///
+/// 1. The entries that share the most short words with the query are scored first. That is a guess, and it
+///    only decides the order. The worst of the best `top` scores among them is the `floor`.
+/// 2. No alignment scores more than the target's residues can earn at best. Entries for which that is below
+///    the floor are dropped.
+/// 3. Some of the query's rows are scored against all that is left. A full alignment scores at most what those
+///    rows gave plus what all other rows can earn at best. Entries for which that is below the floor go too.
+/// 4. What remains is scored in full.
+///
+/// Every dropped entry has at least `top` others above it, so the list is the same as if all had been scored.
+/// Itoh and others (2005) skip targets by upper bounds too.
+pub struct Hunt {
+    rows: Vec<u8>,        // the query as rows of BLOSUM62
+    left: Vec<u64>,       // entries still in the running, longest first
+    priv top: u64,
+    priv floor: i32,
+    priv reach: i32,      // what all rows of the query can earn at best
+    priv found: Vec<Hit>,
+}
+
+/// Starts a hunt for the `top` best entries (0 for all) that score at least `least`.
+pub fn Library.hunt(l: Library, query: [u8], top: u64, least: i32, threads: u64) -> Hunt needs { std.tasks.Tasks } {
+    let h = Hunt { rows: gyrase.align.classes(query, l.classes), left: [], top, floor: least, reach: 0, found: [] }
+    for r in h.rows { h.reach += MOST[(r & 31).to_u64()] }
+    let done = Vec.filled(l.len(), false)
+    if top > 0 && top < l.len() / 3 && l.len() > 200 && !h.rows.is_empty() {
+        let first = l.likely(h.rows, top * 2 + 54)
+        for i in first { done[i] = true }
+        h.found = best_first(l.scan(h.rows, first, threads), top)
+        h.floor = std.num.max(least, h.found[top - 1].score)
+    }
+    h.left = Vec.with_capacity<u64>(l.len())
+    for i in l.order { if !done[i] && l.entries[i].most >= h.floor { h.left.push(i) } }
+    h
+}
+
+/// The rows to score first, or none when that would not save work.
+pub fn Hunt.window(h: Hunt, l: Library) -> Option<(u64, u64)> {
+    let m = h.rows.len()
+    if h.floor <= 0 || h.left.is_empty() { return .None }
+    let mean = l.letters.to_f64() / l.len().to_f64()
+    let spare = (h.reach - h.floor).to_f64()
+    let best = (0u64, m)
+    let from = 0u64
+    let sum = 0.0
+    for to in 1..=m {
+        sum += MOST[(h.rows[to - 1] & 31).to_u64()].to_f64()
+        while from + 1 < to {
+            // What one target in fifty reaches in so many rows by chance.
+            let chance = std.f64.ln(K * (to - from).to_f64() * mean * 50.0) / LAMBDA
+            let less = sum - MOST[(h.rows[from] & 31).to_u64()].to_f64()
+            if less < spare + chance { break }
+            sum = less
+            from += 1
+        }
+        if from > 0 && to - from < best.1 - best.0 { best = (from, to) }
+    }
+    // Whole strips of 16 rows, which is how the graphics processor works.
+    let rows = std.num.min(m, (best.1 - best.0 + 15) / 16 * 16)
+    let start = std.num.min(best.0, m - rows)
+    if (rows + 8 + m / 50) * 20 < m * 17 { .Some((start, start + rows)) } else { .None }
+}
+
+/// Drops the entries that cannot reach the floor any more, given their scores against rows `from..to`.
+pub fn Hunt.sift(mut h: Hunt, l: Library, from: u64, to: u64, hits: [Hit]) {
+    let others = h.reach
+    for r in h.rows[from..to] { others -= MOST[(r & 31).to_u64()] }
+    let keep = Vec.filled(l.len(), false)
+    for hit in hits { if hit.score + others >= h.floor { keep[hit.entry] = true } }
+    let left: Vec<u64> = []
+    for i in h.left { if keep[i] { left.push(i) } }
+    h.left = left
+}
+
+/// The hits, best first, equal scores in file order, given the full scores of all that was left.
+pub fn Hunt.finish(move h: Hunt, hits: [Hit]) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    for hit in h.found { if hit.score >= h.floor { all.push(hit) } }
+    for hit in hits { if hit.score >= h.floor { all.push(hit) } }
+    best_first(all, h.top)
+}
+
+/// Groups of residues that often replace each other, so that distant relatives share words too.
+const KIN: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 1, 9, 10, 11, 12, 13, 14, 15, 8, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+const GROUP: u64 = 2048
+
+/// The `want` entries that share the most words of five residues with the query, longest first. It is only a
+/// guess at the best ones.
+fn Library.likely(l: Library, query: [u8], want: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let words: Vec<u64> = Vec.filled(16384, 0)
+    let kinds = 0u64
+    let code = 0u64
+    for j in 0..query.len() {
+        code = ((code << 4) | KIN[(query[j] & 31).to_u64()].to_u64()) & 1048575
+        let bit = 1u64 << (code & 63).to_u32()
+        if j >= 4 && words[code >> 6] & bit == 0 { words[code >> 6] |= bit; kinds += 1 }
+    }
+    let groups: Vec<u64> = []
+    for g in 0..(l.len() + GROUP - 1) / GROUP { groups.push(g) }
+    let shared = std.tasks.par_map_dynamic(groups, 1) { g =>
+        let mine = Vec.with_capacity<u16>(GROUP)
+        for i in g * GROUP..std.num.min(g * GROUP + GROUP, l.len()) {
+            let n = 0u64
+            let c = 0u64
+            for r in l.codes(i) {
+                c = ((c << 4) | KIN[(r & 31).to_u64()].to_u64()) & 1048575
+                n += (words[c >> 6] >> (c & 63).to_u32()) & 1
+            }
+            // Long entries share some words by chance.
+            n -= std.num.min(n, l.entries[i].letters * kinds >> 17)
+            mine.push(std.num.min(n, 1023).to_u16())
+        }
+        mine
+    }
+    let count: [u64; 1024] = [0; 1024]
+    for g in shared { for n in g { count[n.to_u64()] += 1 } }
+    let level = 1023u64
+    let above = 0u64
+    while level > 0 && above + count[level] < want { above += count[level]; level -= 1 }
+    let room = want - above
+    let chosen = Vec.with_capacity<u64>(want)
+    for g in 0..shared.len() {
+        for k in 0..shared[g].len() {
+            let n = shared[g][k].to_u64()
+            if n > level { chosen.push(g * GROUP + k) }
+            else if n == level && room > 0 { chosen.push(g * GROUP + k); room -= 1 }
+        }
+    }
+    chosen.sort_by { a, b => if l.entries[a].letters == l.entries[b].letters { a.cmp(b) } else { l.entries[b].letters.cmp(l.entries[a].letters) } }
+    chosen
 }
 
 /// The `top` best hits (0 for all), best first, equal scores in file order.
@@ -467,4 +671,14 @@ pub fn bits(score: i32) -> f64 { (LAMBDA * score.to_f64() - std.f64.ln(K)) / std
 /// its values are somewhat smaller.
 pub fn expected(score: i32, query: u64, letters: u64) -> f64 {
     K * query.to_f64() * letters.to_f64() * std.f64.exp(0.0 - LAMBDA * score.to_f64())
+}
+
+/// The lowest score that chance gives at most `most` times. The inverse of [[expected]].
+pub fn least_score(most: f64, query: u64, letters: u64) -> i32 {
+    if query == 0 || letters == 0 { return 0 }
+    let score = 0i32
+    let near = std.f64.ln(K * query.to_f64() * letters.to_f64() / most) / LAMBDA - 2.0
+    if near > 0.0 { score = near.to_i32() }
+    while expected(score, query, letters) > most { score += 1 }
+    score
 }

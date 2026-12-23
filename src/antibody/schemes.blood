@@ -1,0 +1,179 @@
+/// Adapted from Dunbar et al., ANARCI schemes.py. See docs/antibody-data.md.
+namespace gyrase.antibody
+
+@derive(Copy, Eq, Show)
+pub enum Scheme { Imgt, Chothia, Kabat, Martin, Aho }
+
+@derive(Copy, Eq, Show)
+pub struct Label { number: u64, insertion: u64 }
+
+fn plain(n: u64) -> Label { Label { number: n, insertion: 0 } }
+
+/// Fill from alternate ends. Extra residues alternate between the two middle sites,
+/// beginning on the right with insertion codes running backwards.
+fn imgt(first: u64, width: u64, n: u64, i: u64) -> Label {
+    let left = (std.num.min(n,width)+1)/2
+    let right = std.num.min(n,width)/2
+    if i < left { return plain(first+i) }
+    if i >= n-right { return plain(first+width+i-n) }
+    if i < left+(n-width)/2 { return Label { number: first+left-1, insertion: i+1-left } }
+    Label { number: first+left, insertion: n-right-i }
+}
+
+/// Fill positions in numeric order after removing the first missing slots.
+fn ordered(mut out: Vec<Label>, n: u64, order: [u8], site: u64) {
+    let missing = order.len()-std.num.min(n,order.len())
+    let skip = [false;150]
+    let lo = 150u64
+    for j in 0..order.len() {
+        let p = order[j].to_u64()
+        if j < missing { skip[p] = true }
+        lo = std.num.min(p,lo)
+    }
+    for p in lo..lo+order.len() {
+        if !skip[p] { out.push(plain(p)) }
+        if p == site && n > order.len() {
+            for j in 0..n-order.len() { out.push(Label { number: site, insertion: j+1 }) }
+        }
+    }
+}
+
+fn aho1(mut out: Vec<Label>, c: u8, n: u64) {
+    let order: [u8;18] = match c {
+        'K' => [28,27,36,35,37,34,38,33,39,32,40,29,26,30,25,31,41,42],
+        'L' => [28,36,35,37,34,38,27,29,33,39,32,40,26,30,25,31,41,42],
+        'A' | 'B' => [28,36,35,37,34,38,33,39,27,32,40,29,26,30,25,31,41,42],
+        _ => [28,36,35,37,34,38,27,33,39,32,40,29,26,30,25,31,41,42],
+    }
+    ordered(mut out,n,order,36)
+}
+
+fn framework(mut out: Vec<Label>, states: [u64], scheme: Scheme, heavy: bool) {
+    let skip = [false;129]
+    if scheme != .Aho && scheme != .Imgt {
+        if heavy {
+            for p in [10u64,31,32,33,34,58,60,61,73,113,114,115] { skip[p] = true }
+            let k = if scheme == .Martin { 82u64 } else { 92u64 }
+            for p in k..k+3 { skip[p] = true }
+        } else {
+            for p in [30u64,31,32,33,34,35,58,59,60,61,62,63,64,73,81,82,110,111,112,113] { skip[p] = true }
+        }
+    }
+    let dropped = 0u64
+    let prev = 0u64
+    let ins = 0u64
+    for p in states {
+        for q in prev+1..p+1 { if skip[q] { dropped += 1 } }
+        let shift = if scheme != .Aho || p <= 40 { 0u64 } else if p <= 117 { 2u64 } else { 21u64 }
+        if p == prev || (skip[p] && prev+1 == p) { ins += 1 } else { ins = 0 }
+        out.push(Label { number: p+shift-dropped, insertion: ins })
+        prev = p
+    }
+}
+
+fn loop_labels(mut out: Vec<Label>, states: [u64], scheme: Scheme, c: u8, lo: u64, hi: u64) {
+    let n = states.len()
+    if n == 0 { return }
+    if scheme == .Imgt {
+        for i in 0..n { out.push(imgt(lo,hi+1-lo,n,i)) }
+    } else if scheme == .Aho {
+        match lo {
+            1 => {
+                let start = states[0]
+                let order: Vec<u8> = []
+                if start <= 8 { order.push(8) }
+                for j in start..11 { if j != 8 { order.push(j.to_u8()) } }
+                ordered(mut out,n,order,std.num.max(8,start))
+            },
+            25 => aho1(mut out,c,n),
+            56 => {
+                if c == 'A' { ordered(mut out,n,[74,73,63,62,64,61,65,60,66,59,67,58,68,69,70,71,72,75,76,77],63) }
+                else { ordered(mut out,n,[63,62,64,61,65,60,66,59,67,58,68,69,70,71,72,73,74,75,76,77],63) }
+            },
+            76 => ordered(mut out,n,[86,85,87,84,88,83,89,82,90,81,91,80,92,79,93,78],85),
+            _ => ordered(mut out,n,[123,124,122,125,121,126,120,127,119,128,118,129,117,130,116,131,115,132,114,133,113,134,112,135,111,136,110,137,109,138,108,107],123),
+        }
+    } else if c == 'H' {
+        match lo {
+            1 => {
+                if n+states[0] > 10 && states[0] <= 6 {
+                    let site = if scheme == .Martin { 8u64 } else { 6u64 }
+                    for p in states[0]..10 {
+                        out.push(plain(p))
+                        if p == site {
+                            for i in 0..n+states[0]-10 { out.push(Label { number: site, insertion: i+1 }) }
+                        }
+                    }
+                } else { framework(mut out,states,scheme,true) }
+            },
+            24 => {
+                if scheme == .Kabat { ordered(mut out,n,[35,34,33,32,31,30,29,28,27,26,25,24,23],35) }
+                else { ordered(mut out,n,[31,30,29,28,27,26,25,24,23,33,32],31) }
+            },
+            55 => ordered(mut out,n,[52,51,50,53,54,55,56,57],52),
+            66 => {
+                if n > 35 {
+                    for p in 58..93u64 {
+                        out.push(plain(p))
+                        if p == 72 { for i in 0..n-35 { out.push(Label { number: p, insertion: i+1 }) } }
+                    }
+                } else { framework(mut out,states,scheme,true) }
+            },
+            _ => ordered(mut out,n,[100,99,98,97,96,95,101,102,94,93],100),
+        }
+    } else {
+        match lo {
+            24 => {
+                if scheme == .Kabat { ordered(mut out,n,[28,29,30,31,32,33,34,27,26,25,24],27) }
+                else { ordered(mut out,n,[31,32,33,34,30,29,28,27,26,25,24],30) }
+            },
+            57 => {
+                if n > 4 { ordered(mut out,n,[51,52,53,54],52) }
+                else { framework(mut out,states,scheme,false) }
+            },
+            68 => {
+                if scheme != .Kabat && (n == 33 || n > 34) {
+                    for p in 55..89u64 {
+                        if p != 68 || n != 33 { out.push(plain(p)) }
+                        if p == 68 && n > 34 { for i in 0..n-34 { out.push(Label { number: p, insertion: i+1 }) } }
+                    }
+                } else { framework(mut out,states,scheme,false) }
+            },
+            _ => ordered(mut out,n,[95,94,93,92,91,96,97,90,89],95),
+        }
+    }
+}
+
+/// None means this numbering convention is undefined for this chain.
+pub fn number(h: Domain, scheme: Scheme, size: u64) -> Option<Vec<Label>> {
+    let c = h.chain
+    let spans: Vec<u64> = []
+    if scheme == .Imgt { spans.append_copy([27,38,56,65,105,117]) }
+    else if scheme == .Aho { spans.append_copy([1,10,25,40,56,75,76,91,105,117]) }
+    else if c == 'H' {
+        spans.append_copy([1,10,24,if scheme == .Kabat { 40u64 } else { 38u64 },55,65])
+        if scheme == .Martin { spans.append_copy([66,104]) }
+        spans.append_copy([105,117])
+    } else if c == 'K' || c == 'L' { spans.append_copy([24,40,57,67,68,104,105,117]) }
+    else { return .None }
+    let states = h.states.view_of()
+    let out = Vec.with_capacity<Label>(states.len()+1)
+    let at = 0u64
+    let r = 0u64
+    while r < spans.len() {
+        let lo = spans[r]
+        let hi = spans[r+1]
+        let i = at
+        while at < states.len() && states[at] < lo { at += 1 }
+        framework(mut out,states[i..at],scheme,c=='H')
+        let begin = at
+        while at < states.len() && states[at] <= hi { at += 1 }
+        loop_labels(mut out,states[begin..at],scheme,c,lo,hi)
+        r += 2
+    }
+    framework(mut out,states[at..states.len()],scheme,c=='H')
+    if scheme == .Aho && !out.is_empty() && out[out.len()-1] == plain(148) && h.start+out.len() < size {
+        out.push(plain(149))
+    }
+    .Some(out)
+}

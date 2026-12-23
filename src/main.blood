@@ -60,8 +60,14 @@ pub struct SearchArgs {
     top: u64,
     @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
     threads: u64,
-    @cli.Command(help: "Use the graphics processor (Apple silicon Macs)")
+    @cli.Command(short: "e", help: "Leave out hits that chance alone would give more often than this, 0 for no limit", default: "0")
+    evalue: f64,
+    @cli.Command(help: "Use the graphics processor however little there is to do")
     gpu: bool,
+    @cli.Command(help: "Leave the graphics processor alone")
+    cpu: bool,
+    @cli.Command(short: "v", help: "Say on standard error what was done and how long it took")
+    verbose: bool,
     @cli.Command(positional: true, help: "Protein FASTA; every sequence is a query")
     query: str,
     @cli.Command(positional: true, help: "Protein FASTA to search")
@@ -98,33 +104,21 @@ pub enum Command {
     Align { args: AlignArgs },
     @cli.Command(help: "Find the most similar proteins in a library, exactly")
     Search { args: SearchArgs },
+    @cli.Command(help: "Align every sequence of a file with every other")
+    AllPairs { args: gyrase.pairs.Args },
     @cli.Command(help: "Mass, pI, charge, hydropathy and absorbance of proteins")
     Protein { args: ProteinArgs },
+    @cli.Command(help: "Find and number antibody and T cell receptor domains")
+    Antibody { args: gyrase.antibody.Args },
+    @cli.Command(help: "Remove copies of the same molecule from a BAM file, by position and barcode")
+    Dedup { args: gyrase.umi.Args },
     @cli.Command(help: "Drop sequences that line up badly from an alignment")
     Prune { args: PruneArgs },
 }
 
-/// A bad argument that the parser cannot see by itself.
-pub struct Refused { why: str }
-
-const FLUSH: u64 = 1048576
-
-/// Writes and empties `out` once it is a megabyte. False when the reader has gone away.
-fn flush_if_full(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if out.len() < FLUSH { return true }
-    let open = std.sys.Stdio.write_out_or_broken_pipe(out)?
-    out.clear()
-    open
-}
-
-fn percent(part: u64, whole: u64) -> str {
-    if whole == 0 { return "0.00" }
-    std.text.fmt_f64_fixed(part.to_f64() * 100.0 / whole.to_f64(), 2)
-}
-
 fn run(c: Command, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gyrase.gpu.Metal }
-    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.gpu.Unusable, Refused } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gyrase.gpu.Metal }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.gpu.Unusable, gyrase.command.Refused, gyrase.umi.bam.Bad } {
     match c {
         .Stats { args: a } => stats(a, mut out)?,
         .Revcomp { args: a } => revcomp(a, mut out)?,
@@ -132,7 +126,10 @@ fn run(c: Command, mut out: std.bytes.Bytes)
         .Kmers { args: a } => kmers(a, mut out)?,
         .Align { args: a } => align(a, mut out)?,
         .Search { args: a } => search(a, mut out)?,
+        .AllPairs { args: a } => gyrase.pairs.run(a, mut out)?,
         .Protein { args: a } => protein(a, mut out)?,
+        .Antibody { args: a } => gyrase.antibody.run(a, mut out)?,
+        .Dedup { args: a } => gyrase.umi.run(a)?,
         .Prune { args: a } => prune(a, mut out)?,
     }
 }
@@ -153,8 +150,8 @@ fn summarize(path: str) -> gyrase.stats.Summary
 
 fn stats(a: StatsArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
-    if a.files.is_empty() { fail Refused { why: "stats needs at least one file" } }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    if a.files.is_empty() { fail gyrase.command.Refused { why: "stats needs at least one file" } }
     out.push_str("file\tformat\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len\tN50\tQ20(%)\tQ30(%)\tGC(%)\n")
     for path in a.files {
         let s = summarize(path)?
@@ -163,7 +160,7 @@ fn stats(a: StatsArgs, mut out: std.bytes.Bytes)
         out.push_str("$path\t$kind\t${s.records}\t${s.bases}\t${s.shortest}\t")
         out.push_str(std.text.fmt_f64_fixed(mean, 1))
         out.push_str("\t${s.longest}\t${s.n50}\t")
-        out.push_str("${if s.fastq { percent(s.q20, s.bases) } else { "NA" }}\t${if s.fastq { percent(s.q30, s.bases) } else { "NA" }}\t${percent(s.gc, s.bases)}\n")
+        out.push_str("${if s.fastq { gyrase.command.percent(s.q20, s.bases) } else { "NA" }}\t${if s.fastq { gyrase.command.percent(s.q30, s.bases) } else { "NA" }}\t${gyrase.command.percent(s.gc, s.bases)}\n")
     }
 }
 
@@ -191,14 +188,14 @@ fn revcomp(a: RevcompArgs, mut out: std.bytes.Bytes)
             while i > 0 { i -= 1; out.push_byte(q[i]) }
             out.push_byte('\n')
         }
-        if !flush_if_full(mut out)? { return }
+        if !gyrase.command.flush(mut out)? { return }
     }
 }
 
 fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
-    if a.frame != 6 && (a.frame < 1 || a.frame > 3) { fail Refused { why: "--frame must be 1, 2, 3 or 6" } }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    if a.frame != 6 && (a.frame < 1 || a.frame > 3) { fail gyrase.command.Refused { why: "--frame must be 1, 2, 3 or 6" } }
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()
     let reader = gyrase.stream.Reader.new(input, a.file)?
@@ -224,14 +221,14 @@ fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
                 gyrase.fastx.write_fasta(name, aa, a.width, mut out)
             }
         }
-        if !flush_if_full(mut out)? { return }
+        if !gyrase.command.flush(mut out)? { return }
     }
 }
 
 fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
-    if a.size < 1 || a.size > 31 { fail Refused { why: "--size must be 1 to 31" } }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    if a.size < 1 || a.size > 31 { fail gyrase.command.Refused { why: "--size must be 1 to 31" } }
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()
     let reader = gyrase.stream.Reader.new(input, a.file)?
@@ -245,18 +242,18 @@ fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
         out.push_byte('\t')
         out.push_u64(entries[i].count)
         out.push_byte('\n')
-        if !flush_if_full(mut out)? { return }
+        if !gyrase.command.flush(mut out)? { return }
     }
 }
 
 fn align(a: AlignArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, Refused } {
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.command.Refused } {
     let qin = gyrase.stream.Input.open(a.query)?
     defer qin.close()
     let queries = gyrase.stream.Reader.new(qin, a.query)?
     let q = gyrase.fastx.Record.new()
-    if !queries.next(qin, mut q)? { fail Refused { why: "the query file has no sequences" } }
+    if !queries.next(qin, mut q)? { fail gyrase.command.Refused { why: "the query file has no sequences" } }
     let tin = gyrase.stream.Input.open(a.target)?
     defer tin.close()
     let targets = gyrase.stream.Reader.new(tin, a.target)?
@@ -275,8 +272,8 @@ fn align(a: AlignArgs, mut out: std.bytes.Bytes)
         out.push_bytes(t.id())
         out.push_byte('\t')
         out.push_i64(r.score.to_i64())
-        out.push_str("\t${percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
-        if !flush_if_full(mut out)? { return }
+        out.push_str("\t${gyrase.command.percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
+        if !gyrase.command.flush(mut out)? { return }
     }
 }
 
@@ -303,41 +300,46 @@ fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
         } else {
             out.push_str("\t${rec.seq.len()}\tNA\tNA\tNA\tNA\tNA\tNA\n")
         }
-        if !flush_if_full(mut out)? { return }
+        if !gyrase.command.flush(mut out)? { return }
     }
 }
 
 fn search(a: SearchArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gyrase.gpu.Metal }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gyrase.gpu.Metal }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.gpu.Unusable } {
-    // The pool runs one thread per core, however many are asked for.
-    let threads = if a.threads == 0 { 256 } else { a.threads }
+    let threads = gyrase.command.threads(a.threads)
     let qin = gyrase.stream.Input.open(a.query)?
     defer qin.close()
     let queries = gyrase.stream.Reader.new(qin, a.query)?
     let q = gyrase.fastx.Record.new()
     out.push_str("query\ttarget\tscore\tbits\tevalue\n")
-    if a.gpu {
-        let (gpu, library) = all { gyrase.gpu.open()?, gyrase.search.load(a.library, threads)? }
-        let loaded = gpu.load(mut library, threads)?
-        while queries.next(qin, mut q)? {
-            if !report(q, library, gpu.search(loaded, library, q.seq, a.top, threads)?, mut out)? { return }
-        }
-        return
-    }
+    let clock = std.time.Timer.start()
     let library = gyrase.search.load(a.library, threads)?
-    library.pack(threads)
+    library.arrange()
+    if a.verbose { std.sys.Stdio.eprintln("read ${library.len()} sequences, ${library.letters} letters, in ${seconds(clock)} s") }
+    let letters = library.letters
+    let team = gyrase.gpu.Team.new(library, if a.cpu { .Processor } else if a.gpu { .Both } else { .Fastest }, threads)
     while queries.next(qin, mut q)? {
-        if !report(q, library, library.search(q.seq, a.top, threads), mut out)? { return }
+        clock = std.time.Timer.start()
+        let before = team.cells()
+        let least = if a.evalue > 0.0 { gyrase.search.least_score(a.evalue, q.seq.len(), letters) } else { 0 }
+        let hits = team.search(q.seq, a.top, least)?
+        if a.verbose {
+            let all = q.seq.len() * letters
+            std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")
+        }
+        if !report(q, team.library, hits, mut out)? { return }
     }
 }
 
+fn seconds(clock: std.time.Timer) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed(clock.elapsed_ns().to_f64() / 1.0e9, 3) }
+
 fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     // Written so that a NaN is refused too.
-    if !(a.residue >= 0.0 && a.residue <= 1.0) { fail Refused { why: "--residue must be 0 to 1" } }
-    if !(a.sequence >= 0.0 && a.sequence <= 100.0) { fail Refused { why: "--sequence must be 0 to 100" } }
+    if !(a.residue >= 0.0 && a.residue <= 1.0) { fail gyrase.command.Refused { why: "--residue must be 0 to 1" } }
+    if !(a.sequence >= 0.0 && a.sequence <= 100.0) { fail gyrase.command.Refused { why: "--sequence must be 0 to 100" } }
     let aligned = gyrase.prune.load(a.file)?
     let kept = aligned.prune(a.residue, a.sequence, if a.threads == 0 { 256 } else { a.threads })
     let line = std.bytes.Bytes.new()
@@ -345,7 +347,7 @@ fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
         line.clear()
         aligned.cut(row, kept.columns, mut line)
         gyrase.fastx.write_fasta(aligned.name(row), line, a.width, mut out)
-        if !flush_if_full(mut out)? { return }
+        if !gyrase.command.flush(mut out)? { return }
     }
     if kept.rows.is_empty() && aligned.len() > 0 {
         std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: no sequence reached ${a.sequence}% at an overlap of ${a.residue}")
@@ -369,7 +371,7 @@ fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.
         out.push_byte('\t')
         out.push_bytes(library.id(hit.entry))
         out.push_str(tail)
-        if !flush_if_full(mut out)? { return false }
+        if !gyrase.command.flush(mut out)? { return false }
     }
     true
 }
@@ -379,7 +381,7 @@ fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     try {
         let c = cli.parse<Command>(std.os.args())?
@@ -389,7 +391,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     } catch {
         gyrase.stream.Broken { path, why } => complain("$path: $why"),
         gyrase.align.TooBig { cells } => complain("alignment needs $cells cells, over the limit of ${gyrase.align.MAX_CELLS}"),
-        Refused { why } => complain(why),
+        gyrase.command.Refused { why } => complain(why),
+        gyrase.umi.bam.Bad { why } => complain(why),
         gyrase.gpu.Unusable { why } => complain(why),
         std.sys.IoError { kind, path } => complain("$path: ${std.text.show(kind)}"),
         u => cli.report(u),

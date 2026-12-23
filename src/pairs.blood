@@ -1,0 +1,401 @@
+/// Every sequence of a file against every other: the best end-to-end alignment with free end gaps, and the
+/// percent identity it gives. This is what EMBOSS needleall prints, but every alignment is a true optimum.
+///
+/// Eight targets are scored at once in 16 bits. Each cell carries the identical and paired letters of its best
+/// path along with the score, so no path has to be traced back.
+namespace gyrase.pairs
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Use EDNAFULL for DNA instead of BLOSUM62 for protein")
+    dna: bool,
+    @cli.Command(help: "Print a square percent identity matrix in FASTA order")
+    matrix: bool,
+    @cli.Command(help: "Minimum percent identity, inclusive (up to six decimals)", default: "0")
+    at_least: str,
+    @cli.Command(short: "t", help: "Worker count, 0 for all cores", default: "0")
+    threads: u64,
+    @cli.Command(positional: true, help: "FASTA file, optionally gzipped, or - for stdin")
+    file: str,
+}
+
+/// Letters of the DNA score table. U scores as T, but is another letter.
+const BASES: [u8; 15] = b"ATGCSWRYKMBVHDN"
+const DNA: [i32; 225] = [
+    5, -4, -4, -4, -4, 1, 1, -4, -4, 1, -4, -1, -1, -1, -2,
+    -4, 5, -4, -4, -4, 1, -4, 1, 1, -4, -1, -4, -1, -1, -2,
+    -4, -4, 5, -4, 1, -4, 1, -4, 1, -4, -1, -1, -4, -1, -2,
+    -4, -4, -4, 5, 1, -4, -4, 1, -4, 1, -1, -1, -1, -4, -2,
+    -4, -4, 1, 1, -1, -4, -2, -2, -2, -2, -1, -1, -3, -3, -1,
+    1, 1, -4, -4, -4, -1, -2, -2, -2, -2, -3, -3, -1, -1, -1,
+    1, -4, 1, -4, -2, -2, -1, -4, -2, -2, -3, -1, -3, -1, -1,
+    -4, 1, -4, 1, -2, -2, -4, -1, -2, -2, -1, -3, -1, -3, -1,
+    -4, 1, 1, -4, -2, -2, -2, -2, -1, -4, -1, -3, -3, -1, -1,
+    1, -4, -4, 1, -2, -2, -2, -2, -4, -1, -3, -1, -1, -3, -1,
+    -4, -1, -1, -1, -1, -3, -3, -1, -1, -3, -1, -2, -2, -2, -1,
+    -1, -4, -1, -1, -1, -3, -1, -3, -3, -1, -2, -1, -2, -2, -1,
+    -1, -1, -4, -1, -3, -1, -3, -1, -3, -1, -2, -2, -1, -2, -1,
+    -1, -1, -1, -4, -3, -1, -1, -3, -1, -3, -2, -2, -2, -1, -1,
+    -2, -2, -2, -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+]
+
+/// What the best path earned, in half points, and the columns that pair two letters.
+@derive(Copy, Eq, Show)
+pub struct Counts { score: i32, same: u32, paired: u32 }
+
+/// Columns of an alignment of two sequences with `total` letters together.
+pub fn Counts.columns(x: Counts, total: u64) -> u64 { total - x.paired.to_u64() }
+
+/// Letters as rows of the score table.
+pub fn encode(seq: [u8], dna: bool) -> Vec<u8> fails { Invalid } {
+    let map: [u8; 256] = [255; 256]
+    if dna {
+        let uracil: u8 = 'U'
+        map[uracil.to_u64()] = 15
+        for i in 0..15u64 { map[BASES[i].to_u64()] = i.to_u8() }
+    } else {
+        for i in 0..24u64 { map[gyrase.align.ALPHABET[i].to_u64()] = i.to_u8() }
+    }
+    let out = Vec.with_capacity<u8>(seq.len())
+    for i in 0..seq.len() {
+        let b = seq[i]
+        let a = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        let c = map[a.to_u64()]
+        if c == 255 { fail Invalid { at: i + 1 } }
+        out.push(c)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Invalid { at: u64 }
+
+/// Scores of each letter against each other one, doubled so that half points are whole numbers.
+pub fn table(dna: bool) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for a in 0..24u64 {
+        for b in 0..24u64 {
+            let s = if dna && a < 16 && b < 16 {
+                // EDNAFULL scores U as T, but U and T are distinct letters.
+                let i = if a == 15 { 1u64 } else { a }
+                let j = if b == 15 { 1u64 } else { b }
+                DNA[i * 15 + j]
+            } else { gyrase.align.BLOSUM62[a * 24 + b] }
+            out.push((2 * s).to_i16())
+        }
+    }
+    out
+}
+
+const ZERO: Counts = Counts { score: 0, same: 0, paired: 0 }
+const GAP: Counts = Counts { score: -20, same: 0, paired: 0 }
+
+fn next_gap(h: Counts, gap: Counts) -> Counts {
+    let v = gap
+    v.score -= 1
+    if h.score - 20 > v.score {
+        v = h
+        v.score -= 20
+    }
+    v
+}
+
+/// Exact fallback. The shorter sequence is q. Counts include only
+/// diagonals, so free prefixes and suffixes require no bookkeeping.
+pub fn wide(q: [u8], t: [u8], scores: [i16]) -> Counts {
+    let h = Vec.filled(q.len(), ZERO)
+    let gap = Vec.filled(q.len(), GAP)
+    let edge = ZERO
+    let bottom = ZERO
+    let right = ZERO
+    for j in 0..t.len() {
+        let b = t[j]
+        let diag = ZERO
+        let down = GAP
+        for i in 0..q.len() {
+            let x = diag
+            x.score += scores[q[i].to_u64() * 24 + b.to_u64()].to_i32()
+            x.paired += 1
+            if q[i] == b { x.same += 1 }
+            if i + 1 == q.len() && x.score > bottom.score { bottom = x }
+            if j + 1 == t.len() && x.score > right.score { right = x }
+            if gap[i].score > x.score { x = gap[i] }
+            if down.score > x.score { x = down }
+            diag = h[i]
+            h[i] = x
+            gap[i] = next_gap(x, gap[i])
+            down = next_gap(x, down)
+        }
+        if q.len() > 0 && h[q.len() - 1].score > edge.score { edge = h[q.len() - 1] }
+    }
+    let best = ZERO
+    for x in h { if x.score > best.score { best = x } }
+    if edge.score >= best.score { best = edge }
+    if right.score >= best.score { best = right }
+    if bottom.score >= best.score { best = bottom }
+    if q.len() > 0 && h[q.len() - 1].score >= best.score { return h[q.len() - 1] }
+    best
+}
+
+@derive(Copy)
+struct Path { score: simd<i16, 8>, same: simd<i16, 8>, paired: simd<i16, 8> }
+
+@inline
+fn choose(a: Path, b: Path) -> Path {
+    let mask = a.score >= b.score
+    Path { score: std.simd.i16x8.max(a.score, b.score),
+           same: std.simd.i16x8.select(mask, a.same, b.same),
+           paired: std.simd.i16x8.select(mask, a.paired, b.paired) }
+}
+
+@inline
+fn extend(open: Path, old: Path) -> Path {
+    let g = old
+    g.score = std.simd.i16x8.wrapping_sub(old.score, std.simd.i16x8.splat(1))
+    choose(g, open)
+}
+
+@inline
+fn diagonal(diag: Path, letter: u8, bs: simd<i16, 8>, row: [i16]) -> Path {
+    let one = std.simd.i16x8.splat(1)
+    let z = std.simd.i16x8.splat(0)
+    let a = std.simd.i16x8.splat(letter.to_i16())
+    let s = std.simd.i16x8.load_slice(row, letter.to_u64() * 8)
+    Path {
+        score: std.simd.i16x8.sat_add(diag.score, s),
+        same: std.simd.i16x8.wrapping_add(diag.same, std.simd.i16x8.select(a == bs, one, z)),
+        paired: std.simd.i16x8.wrapping_add(diag.paired, one),
+    }
+}
+
+pub struct Sequence { id: std.bytes.Bytes, codes: Vec<u8> }
+
+@derive(Copy)
+pub struct Hit { q: u64, t: u64, counts: Counts }
+
+/// ids is sorted shortest first. Snapshot each lane at its actual right
+/// edge, before any padding could change its answer.
+pub fn batch(seqs: [Sequence], qi: u64, ids: [u64], scores: [i16], mut out: Vec<Hit>) {
+    let q = seqs[qi].codes.view_of()
+    // At (i,j) a free prefix and i paid gaps score at least -19-i.
+    // Reserve another 21 for opening and extending. Each count is <= i.
+    if q.len() > 32000 || q.len() == 0 {
+        for t in ids { out.push(Hit { q: qi, t, counts: wide(q, seqs[t].codes, scores) }) }
+        return
+    }
+    let z = std.simd.i16x8.splat(0)
+    let first = std.simd.i16x8.splat(20)
+    let zero = Path { score: z, same: z, paired: z }
+    let gap = Path { score: std.simd.i16x8.splat(-20), same: z, paired: z }
+    let state = Vec.filled(q.len(), zero)
+    let gaps = Vec.filled(q.len(), gap)
+    let edge = zero
+    let bottom = zero
+    let peak = z
+    let lane = 0u64
+    let row: [i16; 192] = [0; 192]
+    let letters: [i16; 8] = [0; 8]
+    for j in 0..seqs[ids[ids.len() - 1]].codes.len() {
+        for k in lane..ids.len() {
+            let b = seqs[ids[k]].codes[j]
+            letters[k] = b.to_i16()
+            for a in 0..24u64 { row[8 * a + k] = scores[a * 24 + b.to_u64()] }
+        }
+        let bs = std.simd.i16x8.from_array(letters)
+        // A free overhang can follow an opposite paid gap. Keep those
+        // candidates, but prefer a diagonal before the overhang on ties.
+        let ending = j + 1 == seqs[ids[lane]].codes.len()
+        let right = zero
+        if ending {
+            let prev = zero
+            for i in 0..q.len() {
+                right = choose(right, diagonal(prev, q[i], bs, row))
+                prev = state[i]
+            }
+        }
+        let d = zero
+        let diag = zero
+        let down = gap
+        for i in 0..q.len() {
+            let old = state[i]
+            let across = gaps[i]
+            d = diagonal(diag, q[i], bs, row)
+            peak = std.simd.i16x8.max(peak, d.score)
+            let h = choose(d, choose(across, down))
+            let open = h
+            open.score = std.simd.i16x8.wrapping_sub(h.score, first)
+            state[i] = h
+            gaps[i] = extend(open, across)
+            down = extend(open, down)
+            diag = old
+        }
+        edge = choose(edge, state[q.len() - 1])
+        bottom = choose(bottom, d)
+        if ending {
+            let last = zero
+            for cell in state { last = choose(last, cell) }
+            let best = choose(d, choose(choose(bottom, right), choose(edge, last)))
+            while lane < ids.len() && j + 1 == seqs[ids[lane]].codes.len() {
+                let t = ids[lane]
+                let counts = if std.simd.i16x8.lane(peak, lane) == 32767 {
+                    wide(q, seqs[t].codes, scores)
+                } else {
+                    Counts { score: std.simd.i16x8.lane(best.score, lane).to_i32(),
+                        same: std.simd.i16x8.lane(best.same, lane).to_u32(),
+                        paired: std.simd.i16x8.lane(best.paired, lane).to_u32() }
+                }
+                out.push(Hit { q: qi, t, counts })
+                lane += 1
+            }
+        }
+    }
+}
+
+const SCALE: u64 = 1000000
+const FULL: u64 = 100000000
+
+/// A percentage with up to six decimals, in millionths.
+pub fn threshold(s: str) -> u64 fails { gyrase.command.Refused } {
+    let value = 0u64
+    let decimals = false
+    let places = 0u64
+    let digits = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' && !decimals { decimals = true; continue }
+        if c < '0' || c > '9' || value > FULL { fail gyrase.command.Refused { why: "invalid percentage" } }
+        digits += 1
+        value = value * 10 + (c - '0').to_u64()
+        if decimals { places += 1 }
+    }
+    if digits == 0 || places > 6 { fail gyrase.command.Refused { why: "expected a percentage with at most six decimals" } }
+    for _ in places..6u64 { value *= 10 }
+    if value > FULL { fail gyrase.command.Refused { why: "percentage must be in 0..100" } }
+    value
+}
+
+fn read(a: Args) -> Vec<Sequence>
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    let input = gyrase.stream.Input.open(a.file)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, a.file)?
+    let rec = gyrase.fastx.Record.new()
+    let seqs: Vec<Sequence> = []
+    while reader.next(input, mut rec)? {
+        let n = seqs.len() + 1
+        if rec.seq.is_empty() || rec.id().len() == 0 { fail gyrase.command.Refused { why: "record $n needs a name and letters" } }
+        if rec.seq.len() > 97000000 { fail gyrase.command.Refused { why: "record $n exceeds 97 million letters" } }
+        let codes = try { encode(rec.seq, a.dna)? } catch {
+            Invalid { at } => fail gyrase.command.Refused { why: "record $n has an unsupported letter at position $at" },
+        }
+        let id = std.bytes.Bytes.new()
+        id.push_bytes(rec.id())
+        seqs.push(Sequence { id, codes })
+    }
+    seqs
+}
+
+fn percent(value: u64, mut out: std.bytes.Bytes) {
+    out.push_u64(value / SCALE)
+    out.push_byte('.')
+    let div = SCALE
+    while div > 1 {
+        div /= 10
+        out.push_byte('0' + (value / div % 10).to_u8())
+    }
+}
+
+fn slot(i: u64, j: u64) -> u64 {
+    let hi = std.num.max(i, j)
+    hi * (hi + 1) / 2 + std.num.min(i, j)
+}
+
+/// The `all-pairs` command.
+pub fn run(a: Args, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    let cutoff = threshold(a.at_least)?
+    if a.matrix && cutoff > 0 { fail gyrase.command.Refused { why: "use --at-least with the pair list" } }
+    let seqs = read(a)?
+    let n = seqs.len()
+    let scores = table(a.dna)
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { i, j =>
+        let x = seqs[i].codes.len()
+        let y = seqs[j].codes.len()
+        if x == y { i.cmp(j) } else { x.cmp(y) }
+    }
+    if a.matrix && n > 30000 { fail gyrase.command.Refused { why: "matrix limited to 30000 records" } }
+    let size = if a.matrix { n * (n + 1) / 2 } else { 0 }
+    let matrix = Vec.filled<u32>(size, 0)
+    if !a.matrix { out.push_str("query\ttarget\tscore\tidentical\tcolumns\tidentity(%)\n") }
+    let workers = if a.threads == 0 { 256u64 } else { std.num.min(a.threads, 256) }
+    let first = 0u64
+    while first < n {
+        let end = std.num.min(n, first + std.num.clamp(250000u64 / n, 1, 128))
+        let jobs: Vec<(u64, u64, u64)> = []
+        for i in first..end {
+            let q = order[i]
+            let j = if a.matrix { i } else { i + 1 }
+            let cap = seqs[q].codes.len() * FULL
+            while j < n && cutoff * seqs[order[j]].codes.len() <= cap {
+                let start = j
+                while j < n && j < start + 8 && cutoff * seqs[order[j]].codes.len() <= cap { j += 1 }
+                jobs.push((q, start, j))
+            }
+        }
+        let next = std.sync.Atomic.new(0u64)
+        let crew: Vec<u64> = []
+        for k in 0..std.num.min(workers, jobs.len()) { crew.push(k) }
+        let groups = std.tasks.par_map_dynamic(crew, 1) { _ =>
+            let mine: Vec<Hit> = []
+            loop {
+                let job = next.fetch_add(1, .Relaxed)
+                if job >= jobs.len() { break }
+                let (q, start, stop) = jobs[job]
+                batch(seqs, q, order.view_of()[start..stop], scores, mut mine)
+            }
+            mine
+        }
+        let hits: Vec<Hit> = []
+        for g in groups { hits.append_copy(g) }
+        if !a.matrix { hits.sort_by { x, y => if x.q == y.q { x.t.cmp(y.t) } else { x.q.cmp(y.q) } } }
+        for hit in hits {
+            let i = hit.q
+            let j = hit.t
+            let c = hit.counts
+            let cols = c.columns(seqs[i].codes.len() + seqs[j].codes.len())
+            let num = c.same.to_u64() * FULL
+            if num < cutoff * cols { continue }
+            let pid = (num + cols / 2) / cols
+            if a.matrix { matrix[slot(i, j)] = pid.to_u32(); continue }
+            out.push_bytes(seqs[i].id)
+            out.push_byte('\t')
+            out.push_bytes(seqs[j].id)
+            out.push_byte('\t')
+            out.push_u64(c.score.to_u64() / 2)
+            out.push_str(if c.score % 2 == 0 { ".0\t" } else { ".5\t" })
+            out.push_u64(c.same.to_u64())
+            out.push_byte('\t')
+            out.push_u64(cols)
+            out.push_byte('\t')
+            percent(pid, mut out)
+            out.push_byte('\n')
+            if !gyrase.command.flush(mut out)? { return }
+        }
+        first = end
+    }
+    if a.matrix {
+        out.push_str("id")
+        for seq in seqs { out.push_byte('\t'); out.push_bytes(seq.id) }
+        out.push_byte('\n')
+        for i in 0..n {
+            out.push_bytes(seqs[i].id)
+            for j in 0..n { out.push_byte('\t'); percent(matrix[slot(i, j)].to_u64(), mut out) }
+            out.push_byte('\n')
+            if !gyrase.command.flush(mut out)? { return }
+        }
+    }
+}

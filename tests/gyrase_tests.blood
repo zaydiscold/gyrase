@@ -327,12 +327,17 @@ test "a damaged file is named in the complaint" {
     }
 }
 
+/// The best hits when every entry is scored in full, by the processor.
+fn full(l: gyrase.search.Library, query: [u8], top: u64, threads: u64) -> Vec<gyrase.search.Hit> needs { std.tasks.Tasks } {
+    gyrase.search.best_first(l.scan(gyrase.align.classes(query, gyrase.align.class_table()), l.order, threads), top)
+}
+
 /// Every score of `query` against `targets`, in order.
 fn search_all(query: [u8], targets: [Vec<u8>]) -> Vec<i32> needs { std.tasks.Tasks } fails { gyrase.search.TooLong } {
     let library = gyrase.search.Library.new()
     for t in targets { library.add(b"t", t)? }
-    library.pack(2)
-    let hits: Vec<gyrase.search.Hit> = library.search(query, 0, 2)
+    library.arrange()
+    let hits = full(library, query, 0, 2)
     hits.sort_by { a, b => a.entry.cmp(b.entry) }
     let out: Vec<i32> = []
     for hit in hits { out.push(hit.score) }
@@ -381,10 +386,10 @@ test "search past what 16 bits hold" {
 test "search keeps the best hits and file order for ties" {
     let library = gyrase.search.Library.new()
     for t in ["WWW", "CCC", "WW", "WWW", "WCW", "WWW"] { library.add(t, t)? }
-    provide { std.tasks.PoolTasks } { library.pack(3) }
-    let hits: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { library.search(b"WWW", 2, 4) }
+    library.arrange()
+    let hits: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { full(library, b"WWW", 2, 4) }
     assert hits.len() == 2 && hits[0].entry == 0 && hits[1].entry == 3 && hits[1].score == 33
-    let none: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { library.search(b"", 0, 1) }
+    let none: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { full(library, b"", 0, 1) }
     assert none.len() == 6 && none[0].score == 0
 }
 
@@ -433,28 +438,118 @@ test "half floats hold every score below the rerun limit" {
     assert gyrase.gpu.half_bits(1) == 0x3C00 && gyrase.gpu.half_bits(-20) == 0xCD00 && gyrase.gpu.half_bits(-1) == 0xBC00
 }
 
+test "sixteen by sixteen letters are turned in place" {
+    let l = gyrase.search.Library.new()
+    let seed = 3u64
+    for n in 0..40u64 { l.add(b"t", letters_from(mut seed, 40 - n, 24))? }
+    for count in 1..17u64 {
+        let ids: Vec<u64> = []
+        for k in 0..count { ids.push(k * 2) }
+        let packed: Vec<u8> = []
+        l.interleave(ids, mut packed)
+        assert packed.len() == 640
+        for j in 0..40u64 { for k in 0..16u64 {
+            let want = if k < count && j < l.letters_of(ids[k]) { l.codes(ids[k])[j] } else { 24u8 }
+            assert packed[j * 16 + k] == want
+        } }
+    }
+}
+
+test "a list shared from both ends gives every entry to exactly one side" {
+    let b = gyrase.search.Between.new(3, 100)
+    assert b.take(10, true) == (3u64, 13u64) && b.take(16, false) == (84u64, 100u64)
+    assert b.take_until(80) && !b.take_until(85)
+    assert b.left() == (80u64, 84u64)
+    assert b.take(16, false) == (80u64, 84u64) && b.take(16, true).0 == b.take(16, false).1
+}
+
+/// A library of unrelated letters with relatives of `query` in it: pieces of it, changed here and there, some
+/// of them twice so that scores tie.
+fn family(query: [u8], mut seed: u64, size: u64) -> gyrase.search.Library fails { gyrase.search.TooLong } {
+    let l = gyrase.search.Library.new()
+    for i in 0..size {
+        let t = letters_from(mut seed, (i * 37) % 300, 20)
+        if i % 9 == 4 && !query.is_empty() {
+            seed = (seed * 48271) % 2147483647
+            let from = seed % query.len()
+            for j in from..query.len() {
+                seed = (seed * 48271) % 2147483647
+                t.push(if seed % 100 < i % 70 { gyrase.align.ALPHABET[seed / 100 % 24] } else { query[j] })
+            }
+        }
+        l.add(b"t", t)?
+        if i % 27 == 4 { l.add(b"again", t)? }
+    }
+    l.add(b"empty", b"")?
+    l.add(b"unknown", Vec.filled<u8>(50, 'X'))?
+    l.arrange()
+    l
+}
+
+/// Lists that differ from the first hits of a full search, for queries and list lengths of all kinds.
+fn hunt_mismatches(mode: gyrase.gpu.Use, size: u64) -> u64
+    needs { gyrase.gpu.Metal, std.tasks.Tasks }
+    fails { gyrase.gpu.Unusable, gyrase.search.TooLong } {
+    let seed = 11u64
+    let wrong = 0u64
+    for m in [0u64, 1, 5, 16, 90, 333, 900] {
+        let q = letters_from(mut seed, m, if m == 90 { 3 } else { 20 })
+        let team = gyrase.gpu.Team.new(family(q, mut seed, size)?, mode, 3)
+        let all: Vec<gyrase.search.Hit> = full(team.library, q, 0, 2)
+        assert all.len() == team.library.len()
+        for top in [0u64, 1, 2, 10, 60, 5000] { for least in [0i32, 45, 300] {
+            let want: Vec<gyrase.search.Hit> = []
+            for hit in all { if hit.score >= least && (top == 0 || want.len() < top) { want.push(hit) } }
+            let got: Vec<gyrase.search.Hit> = team.search(q, top, least)?
+            if got.len() != want.len() { wrong += 1; continue }
+            for k in 0..got.len() { if got[k].entry != want[k].entry || got[k].score != want[k].score { wrong += 1; break } }
+        } }
+    }
+    wrong
+}
+
+test "leaving out entries that cannot win changes nothing" {
+    provide { gyrase.gpu.Metal, std.tasks.PoolTasks } {
+        assert hunt_mismatches(.Processor, 700)? == 0
+    }
+}
+
+test "no residue scores more than its highest score" {
+    for a in 0..24u64 {
+        let most = -9i32
+        for b in 0..24u64 { most = std.num.max(most, gyrase.align.BLOSUM62[a * 24 + b]) }
+        assert gyrase.search.MOST[a] == most
+    }
+}
+
+test "the least score is the first that chance gives seldom enough" {
+    for most in [1.0e-50f64, 0.001, 1.0, 10.0, 1.0e9] {
+        let s = gyrase.search.least_score(most, 300, 200000000)
+        assert gyrase.search.expected(s, 300, 200000000) <= most
+        assert s == 0 || gyrase.search.expected(s - 1, 300, 200000000) > most
+    }
+}
+
 /// Pairs the GPU and the processor score differently, at every chain length. The library has empty,
 /// short, related and very long entries; the queries sit on both sides of a strip and score past 2,048.
 fn gpu_mismatches() -> u64 needs { gyrase.gpu.Metal, std.tasks.Tasks } fails { gyrase.gpu.Unusable, gyrase.search.TooLong } {
     let seed = 7u64
     let wrong = 0u64
     for links in [0u64, 1, 2, 4, 8, 16, 32] {
-        let g = gyrase.gpu.open(links)?
         let l = gyrase.search.Library.new()
         for i in 0..120u64 { l.add(b"t", letters_from(mut seed, (i * i) % 211, if i % 3 == 0 { 3 } else { 24 }))? }
         l.add(b"w", Vec.filled<u8>(300, 'W'))?
         if links == 0 { l.add(b"beyond", Vec.filled<u8>(262145, 'W'))?; l.add(b"most", Vec.filled<u8>(262144, 'W'))? }
-        let loaded = g.load(mut l, 2)?
-        let on_gpu: Vec<Vec<gyrase.search.Hit>> = []
+        l.arrange()
+        let team = gyrase.gpu.Team.new(l, .Both, 2, links)
         let queries: Vec<Vec<u8>> = []
         for m in [0u64, 1, 200] { queries.push(Vec.filled<u8>(m, 'W')) }
         for m in [15u64, 16, 17, 33, 600] { queries.push(letters_from(mut seed, m, if m == 600 { 3 } else { 24 })) }
-        for q in queries { on_gpu.push(g.search(loaded, l, q, 0, 2)?) }
-        l.pack(2)
-        for i in 0..queries.len() {
-            let hits: Vec<gyrase.search.Hit> = l.search(queries[i], 0, 2)
-            assert hits.len() == l.len() && on_gpu[i].len() == l.len()
-            for k in 0..hits.len() { if hits[k].entry != on_gpu[i][k].entry || hits[k].score != on_gpu[i][k].score { wrong += 1 } }
+        for q in queries {
+            let on_gpu: Vec<gyrase.search.Hit> = team.search(q, 0, 0)?
+            let hits: Vec<gyrase.search.Hit> = full(team.library, q, 0, 2)
+            assert hits.len() == team.library.len() && on_gpu.len() == hits.len()
+            for k in 0..hits.len() { if hits[k].entry != on_gpu[k].entry || hits[k].score != on_gpu[k].score { wrong += 1 } }
         }
     }
     wrong
@@ -473,6 +568,11 @@ fn letters_from(mut seed: u64, n: u64, kinds: u64) -> Vec<u8> {
 test "the GPU agrees with the processor at every chain length" {
     if !(std.os.target() is .MacOs) { return }
     provide { gyrase.gpu.Metal, std.tasks.PoolTasks } { assert gpu_mismatches()? == 0 }
+}
+
+test "leaving out entries changes nothing when both processors work" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { gyrase.gpu.Metal, std.tasks.PoolTasks } { assert hunt_mismatches(.Both, 700)? == 0 }
 }
 
 /// The rows an alignment keeps, with the columns that go gone.

@@ -1,0 +1,194 @@
+namespace gyrase.umi.network
+
+@derive(Copy, Eq)
+pub enum Method { Directional, Cluster, Adjacency, Unique, Percentile }
+
+/// Three bits per base keep N distinct. Numeric order matches byte order for equal lengths.
+pub fn encode(s: [u8]) -> u64 fails { gyrase.umi.bam.Bad } {
+    if s.len() == 0 || s.len() > 21 { fail gyrase.umi.bam.Bad { why: "expected a 1 to 21 base UMI" } }
+    let x = 0u64
+    for b in s {
+        x <<= 3
+        match b {
+            'A' => {}, 'C' => x += 1, 'G' => x += 2, 'N' => x += 3, 'T' => x += 4,
+            _ => fail gyrase.umi.bam.Bad { why: "UMI must use ACGNT" },
+        }
+    }
+    x
+}
+
+pub fn decode(x: u64, length: u64) -> str {
+    let b: Vec<u8> = []
+    for i in 0..length { b.push(b"ACGNT"[(x >> (3*(length-1-i))) & 7]) }
+    std.text.from_utf8_lossy(b)
+}
+
+@derive(Copy)
+pub struct Node { code: u64, count: u64, read: u64, quality: u8, ties: u64 }
+@derive(Copy)
+pub struct Hit { index: u64, total: u64 }
+
+pub struct Group { nodes: Vec<Node>, index: Map<u64,u64> }
+pub fn Group.new() -> Group { Group { nodes: [], index: Map.new<u64,u64>() } }
+
+pub fn Group.add(mut g: Group, code: u64, read: u64, q: u8, mut rng: gyrase.umi.random.Mt) -> u64 {
+    let n = g.nodes.len()
+    let i = n
+    if n < 16 {
+        for j in 0..n { if g.nodes[j].code == code { i = j; break } }
+    } else {
+        if n == 16 && g.index.is_empty() {
+            for j in 0..n { g.index.insert(g.nodes[j].code, j) }
+        }
+        if g.index.lookup(code) is .Some(j) { i = j } else { g.index.insert(code, n) }
+    }
+    if i == n { g.nodes.push(Node { code, read, quality: q, count: 1, ties: 0 }); return std.u64.MAX }
+    let a = g.nodes[i]
+    a.count += 1
+    if q > a.quality { a.read = read; a.quality = q; a.ties = 0 }
+    else if q == a.quality {
+        // The reference starts this counter at zero, even after a quality upgrade.
+        a.ties += 1
+        if rng.draw() < 1.0 / a.ties.to_f64() { a.read = read }
+    }
+    let previous = g.nodes[i].read
+    g.nodes[i] = a
+    if a.read == read { previous } else { read }
+}
+
+fn neighbors(g: Group, i: u64, length: u64, mut out: Vec<u64>) {
+    out.clear()
+    let x = g.nodes[i].code
+    if g.nodes.len() <= 96 {
+        for j in 0..g.nodes.len() {
+            let d = x ^ g.nodes[j].code
+            let bits = (d | (d >> 1) | (d >> 2)) & 0x1249249249249249
+            if bits != 0 && (bits & (bits-1)) == 0 { out.push(j) }
+        }
+    } else {
+        for k in 0..length {
+            let shift = 3*k
+            let old = (x >> shift) & 7
+            for b in 0..5u64 {
+                if b == old { continue }
+                if g.index.lookup(x ^ ((old ^ b) << shift)) is .Some(j) { out.push(j) }
+            }
+        }
+    }
+}
+
+fn leads(g: Group, a: u64, b: u64) -> bool {
+    let x = g.nodes[a]
+    let y = g.nodes[b]
+    x.count > y.count || (x.count == y.count && x.code < y.code)
+}
+
+/// Adjacency uses the shortest covering prefix, including already covered leaders.
+fn adjacency(g: Group, mut component: Vec<u64>, length: u64, mut used: Vec<bool>, mut out: Vec<Hit>) {
+    component.sort_by { a,b => if leads(g,a,b) { .Less } else if a == b { .Equal } else { .Greater } }
+    let near: Vec<u64> = []
+    let remaining = component.len()
+    let count = 0u64
+    for i in component {
+        count += 1
+        neighbors(g, i, length, mut near)
+        near.push(i)
+        for j in near { if !used[j] { used[j] = true; remaining -= 1 } }
+        if remaining == 0 { break }
+    }
+    for i in component { used[i] = false }
+    for k in 0..count { used[component[k]] = true }
+    for k in 0..count {
+        let i = component[k]
+        let total = g.nodes[i].count
+        neighbors(g, i, length, mut near)
+        for j in near { if !used[j] { used[j] = true; total += g.nodes[j].count } }
+        out.push(Hit { index: i, total })
+    }
+}
+
+pub fn Group.select(g: Group, method: Method, length: u64) -> Vec<Hit> {
+    let n = g.nodes.len()
+    let out: Vec<Hit> = []
+    if n <= 1 || method == .Unique || method == .Percentile {
+        let threshold = 0u64
+        if method == .Percentile && n > 1 {
+            let counts: Vec<u64> = []
+            for a in g.nodes { counts.push(a.count) }
+            counts.sort()
+            threshold = (counts[(n-1)/2]+counts[n/2])/200
+        }
+        for i in 0..n {
+            if g.nodes[i].count > threshold { out.push(Hit { index: i, total: g.nodes[i].count }) }
+        }
+        return out
+    }
+    let order: Vec<u64> = []
+    let seen: Vec<bool> = []
+    let used: Vec<bool> = []
+    for i in 0..n { order.push(i); seen.push(false); used.push(false) }
+    order.sort_by { a,b => if g.nodes[a].count == g.nodes[b].count { a.cmp(b) } else { g.nodes[b].count.cmp(g.nodes[a].count) } }
+    let near: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for root in order {
+        if seen[root] { continue }
+        queue.clear()
+        queue.push(root)
+        seen[root] = true
+        let best = root
+        let total = 0u64
+        let k = 0u64
+        while k < queue.len() {
+            let i = queue[k]
+            k += 1
+            if leads(g,i,best) { best = i }
+            total += g.nodes[i].count
+            neighbors(g, i, length, mut near)
+            for j in near {
+                if seen[j] { continue }
+                if method == .Directional && g.nodes[i].count < 2*g.nodes[j].count-1 { continue }
+                seen[j] = true
+                queue.push(j)
+            }
+        }
+        if method == .Adjacency && queue.len() > 1 {
+            adjacency(g, mut queue, length, mut used, mut out)
+        } else { out.push(Hit { index: best, total }) }
+    }
+    out
+}
+
+test "directional chain, lexical tie and N" {
+    let g = Group.new()
+    let rng = gyrase.umi.random.Mt.new(1, true)
+    for i in 0..5u64 { let _ = g.add(encode(b"AAA")?, i, 30, mut rng) }
+    for i in 0..3u64 { let _ = g.add(encode(b"AAN")?, i, 30, mut rng) }
+    let _ = g.add(encode(b"ANN")?, 8, 30, mut rng)
+    assert g.select(.Directional, 3)[0].total == 9
+    assert g.select(.Adjacency, 3).len() == 2
+    assert g.select(.Unique, 3).len() == 3
+    assert decode(encode(b"TNGCA")?, 5) == "TNGCA"
+}
+
+test "first MAPQ tie always replaces, including after upgrade" {
+    let rng = gyrase.umi.random.Mt.new(42, true)
+    let g = Group.new()
+    let _ = g.add(0, 0, 12, mut rng)
+    let _ = g.add(0, 1, 12, mut rng)
+    assert g.nodes[0].read == 1
+    let _ = g.add(0, 2, 60, mut rng)
+    let _ = g.add(0, 3, 60, mut rng)
+    let _ = g.add(0, 4, 10, mut rng)
+    assert g.nodes[0].read == 3
+    assert g.nodes[0].count == 5
+}
+
+test "lexical representative and percentile strict cutoff" {
+    let rng = gyrase.umi.random.Mt.new(42, true)
+    let g = Group.new()
+    let _ = g.add(encode(b"AT")?, 0, 60, mut rng)
+    let _ = g.add(encode(b"AN")?, 1, 60, mut rng)
+    assert g.select(.Directional, 2)[0].index == 1
+    g.nodes[0].count = 199
+    assert g.select(.Percentile, 2).len() == 1
+}

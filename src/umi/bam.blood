@@ -1,0 +1,221 @@
+/// Streaming BAM framing. Keep the header and each alignment in their original binary form.
+namespace gyrase.umi.bam
+
+@derive(Eq, Show)
+pub struct Bad { why: str }
+
+const EOF_BLOCK: [u8; 28] = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0\x42\x43\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0"
+const CHUNK: u64 = 60000
+const LIMIT: u64 = 67108864
+
+pub fn word(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+pub fn signed(b: [u8], at: u64) -> i64 { std.bytes.load_u32_le(b, at).cast_signed().to_i64() }
+
+pub struct Reader {
+    raw: std.bytes.Bytes, buf: std.bytes.Bytes, at: u64, ended: bool, eof: bool, threads: u64,
+    refs: u64, id: u64, tid: i64, pos: i64,
+}
+
+pub fn Reader.new(threads: u64) -> Reader {
+    Reader { raw: std.bytes.Bytes.new(), buf: std.bytes.Bytes.new(), at: 0, ended: false, eof: false,
+        threads: std.num.max(1u64, std.num.min(threads,4u64)), refs: 0, id: 0, tid: -1, pos: -1 }
+}
+
+fn lanes(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(i) }
+    v
+}
+
+fn Reader.fill(mut r: Reader, fd: std.os.Fd, need: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if r.buf.len() - r.at >= need { return true }
+    r.buf.consume(r.at)
+    r.at = 0
+    while r.buf.len() < need {
+        let cuts: Vec<u64> = [0]
+        let at = 0u64
+        while cuts.len() <= r.threads * 4 {
+            while !r.ended && r.raw.len() - at < 65536 {
+                r.raw.reserve(262144)
+                if std.sys.Fs.read_some(fd, mut r.raw)? == 0 { r.ended = true }
+            }
+            let b = r.raw.view_of()
+            if b.len() == at { break }
+            if b.len() - at < 28 || b[at..at+4] != b"\x1f\x8b\x08\x04" || b[at+10..at+16] != b"\x06\0BC\x02\0" {
+                fail Bad { why: "expected a complete BGZF block" }
+            }
+            let size = std.bytes.load_u16_le(b, at+16).to_u64() + 1
+            if size < 28 || size > b.len() - at { fail Bad { why: "truncated BGZF block" } }
+            r.eof = size == 28 && b[at..at+size] == EOF_BLOCK
+            at += size
+            cuts.push(at)
+        }
+        if at == 0 {
+            if !r.eof { fail Bad { why: "missing BGZF end marker" } }
+            return false
+        }
+        let b = r.raw.view_of()
+        let n = cuts.len() - 1
+        let width = std.num.min(r.threads, n)
+        let parts = std.tasks.par_map_dynamic(lanes(width), 1) { k =>
+            let out = Vec.with_capacity<u8>(65536 * (n / width + 1))
+            let ok = for j in (k*n/width)..((k+1)*n/width) {
+                let block = b[cuts[j]..cuts[j+1]]
+                let plain = try { std.compress.gzip.decompress(block, 65536)? } catch {
+                    std.compress.gzip.Error.BadMagic => break false,
+                    std.compress.gzip.Error.Corrupt => break false,
+                    std.compress.gzip.Error.Truncated => break false,
+                    std.compress.gzip.Error.ChecksumMismatch => break false,
+                    std.compress.gzip.Error.OutputTooLarge => break false,
+                }
+                out.append_copy(plain)
+            } else { true }
+            (ok, out)
+        }
+        for (ok, bytes) in parts {
+            if !ok { fail Bad { why: "damaged BGZF data or checksum" } }
+            r.buf.push_bytes(bytes)
+        }
+        r.raw.consume(at)
+    }
+    true
+}
+
+fn Reader.require_bytes(mut r: Reader, fd: std.os.Fd, n: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if n > LIMIT || !r.fill(fd, n)? { fail Bad { why: "truncated or oversized BAM header or record" } }
+}
+
+/// Returns the original header, including the binary reference dictionary.
+pub fn Reader.header(mut r: Reader, fd: std.os.Fd) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    r.require_bytes(fd, 8)?
+    if r.buf.view_of()[0..4] != b"BAM\x01" { fail Bad { why: "expected BAM magic" } }
+    let n = 12 + word(r.buf.view_of(), 4)
+    r.require_bytes(fd, n)?
+    r.refs = word(r.buf.view_of(), n-4)
+    for _ in 0..r.refs {
+        r.require_bytes(fd, n+4)?
+        let size = word(r.buf.view_of(), n)
+        n += 8 + size
+        r.require_bytes(fd, n)?
+        if size < 2 || r.buf.view_of()[n-5] != 0 { fail Bad { why: "bad BAM reference name" } }
+    }
+    let h = std.bytes.Bytes.new()
+    h.push_bytes(r.buf.view_of()[0..n])
+    r.at = n
+    h
+}
+
+/// Returns a byte offset into buf, valid until the next call. Zero length means EOF.
+pub fn Reader.next(mut r: Reader, fd: std.os.Fd) -> (u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if !r.fill(fd, 4)? {
+        if r.buf.len() != 0 { fail Bad { why: "partial BAM record size" } }
+        return (0, 0)
+    }
+    let size = 4 + word(r.buf.view_of(), r.at)
+    if size < 37 { fail Bad { why: "short BAM core" } }
+    r.require_bytes(fd, size)?
+    let a = r.at
+    r.at += size
+    r.id += 1
+    let b = r.buf.view_of()[a..r.at]
+    let name = b[12].to_u64()
+    let seq = word(b, 20)
+    if name < 2 || 36 + name + 4 * cigar_count(b) + seq + (seq+1)/2 > size || b[35+name] != 0 {
+        fail Bad { why: "invalid BAM layout at record ${r.id}" }
+    }
+    let tid = signed(b, 4)
+    let pos = signed(b, 8)
+    if tid < -1 || tid >= r.refs.to_i64() || pos < -1 || ((b[18] & 4) == 0 && (tid < 0 || pos < 0)) {
+        fail Bad { why: "invalid coordinate at record ${r.id}" }
+    }
+    if r.id > 1 && ((tid >= 0 && (r.tid < 0 || tid < r.tid)) || (tid == r.tid && pos < r.pos)) {
+        fail Bad { why: "input is not coordinate sorted at record ${r.id}" }
+    }
+    r.tid = tid
+    r.pos = pos
+    (a, size)
+}
+
+fn cigar_count(b: [u8]) -> u64 { std.bytes.load_u16_le(b, 16).to_u64() }
+
+/// UMI-tools uses the unclipped 5' coordinate, exclusive on the reverse strand.
+pub fn five_prime(b: [u8]) -> i64 fails { Bad } {
+    let n = cigar_count(b)
+    if n == 0 { fail Bad { why: "mapped read without CIGAR" } }
+    let p = 36 + b[12].to_u64()
+    let pos = signed(b, 8)
+    let first = word(b, p)
+    if (b[18] & 16) == 0 {
+        if (first & 15) == 4 { pos -= (first >> 4).to_i64() }
+        return pos
+    }
+    let span = 0u64
+    for k in 0..n {
+        let c = word(b, p+4*k)
+        let op = c & 15
+        if op == 0 || op == 2 || op == 3 || op == 7 || op == 8 { span += c >> 4 }
+        if op == 4 && k+1 == n { pos += (c >> 4).to_i64() }
+    }
+    pos + std.num.max(1u64, span).to_i64()
+}
+
+fn pack(b: [u8]) -> Vec<u8> {
+    let gzip = std.compress.gzip.compress_level(b, 1)
+    if gzip.len() + 8 > 65536 { gzip = std.compress.gzip.compress_level(b, 0) }
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(EOF_BLOCK[i]) }
+    out.push_u16_le((gzip.len()+7).to_u16())
+    for i in 10..gzip.len() { out.push(gzip[i]) }
+    out
+}
+
+pub struct Writer { buf: std.bytes.Bytes, threads: u64 }
+pub fn Writer.new(threads: u64) -> Writer { Writer { buf: std.bytes.Bytes.new(), threads: std.num.max(1u64, std.num.min(threads,4u64)) } }
+
+pub fn Writer.write(mut w: Writer, f: std.sys.AtomicFile, b: [u8])
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.buf.push_bytes(b)
+    if w.buf.len() >= CHUNK * w.threads { w.flush(f)? }
+}
+
+fn Writer.flush(mut w: Writer, f: std.sys.AtomicFile)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    while w.buf.len() > 0 {
+        let b = w.buf.view_of()
+        let n = std.num.min(w.threads, (b.len()+CHUNK-1)/CHUNK)
+        let blocks = std.tasks.par_map_dynamic(lanes(n), 1) { i =>
+            pack(b[i*CHUNK..std.num.min(b.len(), (i+1)*CHUNK)])
+        }
+        for block in blocks { f.write_all(block)? }
+        w.buf.consume(std.num.min(w.buf.len(), n*CHUNK))
+    }
+}
+
+pub fn Writer.finish(mut w: Writer, f: std.sys.AtomicFile)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.flush(f)?
+    f.write_all(EOF_BLOCK)?
+}
+
+test "BGZF length includes extra fields and trailer" {
+    let b = pack(b"ACGT")
+    assert std.bytes.load_u16_le(b, 16).to_u64() + 1 == b.len()
+    assert std.compress.gzip.decompress(b, 65536)? == b"ACGT"
+}
+
+test "5 prime clipping, reference skips and insertions" {
+    let b: Vec<u8> = []
+    b.resize_u8(38, 0)
+    b[12] = 2
+    b[16] = 6
+    b.put_u32_le(8, 105)
+    // 5S 10M 2I 100N 4= 3S
+    for c in [84u32, 160, 33, 1603, 71, 52] { b.push_u32_le(c) }
+    assert five_prime(b)? == 100
+    b[18] = 16
+    assert five_prime(b)? == 222
+}

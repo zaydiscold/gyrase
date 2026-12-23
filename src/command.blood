@@ -1,0 +1,23 @@
+/// What the commands share.
+namespace gyrase.command
+
+/// A bad argument that the parser cannot see by itself.
+pub struct Refused { why: str }
+
+const FULL: u64 = 1048576
+
+/// Writes and empties `out` once it is a megabyte. False when the reader has gone away.
+pub fn flush(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() < FULL { return true }
+    let open = std.sys.Stdio.write_out_or_broken_pipe(out)?
+    out.clear()
+    open
+}
+
+pub fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.00" }
+    std.text.fmt_f64_fixed(part.to_f64() * 100.0 / whole.to_f64(), 2)
+}
+
+/// The pool runs one thread per core, however many are asked for.
+pub fn threads(asked: u64) -> u64 { if asked == 0 { 256 } else { asked } }
