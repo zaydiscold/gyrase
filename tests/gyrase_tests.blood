@@ -10,7 +10,8 @@ fn rc(seq: [u8]) -> str {
 
 fn aa(seq: [u8]) -> str {
     let out = std.bytes.Bytes.new()
-    gyrase.dna.translate(seq, 0, mut out)
+    let .Some(code) = gyrase.dna.Code.of(1) else { return "" }
+    code.translate(seq, 0, mut out)
     text(out)
 }
 
@@ -269,11 +270,30 @@ test "nothing in common gives an empty local alignment" {
     assert l.score == 0 && l.cigar == "" && l.columns == 0
 }
 
+test "genetic codes by NCBI number" {
+    assert gyrase.dna.Code.of(0) is .None && gyrase.dna.Code.of(7) is .None && gyrase.dna.Code.of(34) is .None
+    let .Some(standard) = gyrase.dna.Code.of(1) else { assert false; return }
+    let .Some(mito) = gyrase.dna.Code.of(2) else { assert false; return }
+    let .Some(bacteria) = gyrase.dna.Code.of(11) else { assert false; return }
+    assert standard.codon('T', 'G', 'A') == '*' && mito.codon('u', 'g', 'a') == 'W' && mito.codon('A', 'G', 'R') == '*'
+    assert bacteria.starts_with(b"GTGAAA") && !standard.starts_with(b"GTGAAA") && standard.starts_with(b"CTG")
+    assert !bacteria.starts_with(b"GT") && !bacteria.starts_with(b"NTG")
+}
+
+test "position numbers at the start of pasted lines are not letters" {
+    assert dump(b">a\n        1 mvlspadktn vkaaw\n       61 kk\n121 q\n")? == "a:mvlspadktnvkaawkkq:|"
+    // Anything else with digits stays as it was: qualities, color space reads.
+    assert dump(b">a\n40 40 38\n12\n>b\nT0123\n")? == "a:40403812:|b:T0123:|"
+}
+
 test "protein properties, and refusal of unknown residues" {
     let .Some(p) = gyrase.protein.measure(b"PETER*") else { assert false; return }
     assert p.length == 5
     assert std.text.fmt_f64_fixed(p.pi, 2) == "4.53"
     assert gyrase.protein.measure(b"PEXTER") is .None
+    // Selenocysteine weighs 168.05 as a free amino acid; nothing gives it a hydropathy.
+    let .Some(u) = gyrase.protein.measure(b"GU") else { assert false; return }
+    assert u.rare && std.text.fmt_f64_fixed(u.mass, 2) == "225.10" && !p.rare
     assert gyrase.protein.measure(b"") is .None
 }
 
@@ -435,26 +455,44 @@ test "a prepared library is the library it was made from" {
     }
 }
 
+fn index_args(to: str) -> gyrase.search_command.IndexArgs { gyrase.search_command.IndexArgs { threads: 1, library: "/l.fa", to: to.clone() } }
+
+test "index overwrites prepared libraries and nothing else" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        let fasta = b">one\nACDEFGH\n"
+        for path in ["/l.fa", "/other.fa"] { std.sys.Fs.write(path, fasta.to_vec())? }
+        let out = std.bytes.Bytes.new()
+        for to in ["/l.fa", "/other.fa", "-"] {
+            assert try { gyrase.search_command.index(index_args(to), mut out)?; false } catch { gyrase.command.Refused { .. } => true, _ => ? }
+        }
+        assert std.sys.Fs.read("/l.fa")? == fasta && std.sys.Fs.read("/other.fa")? == fasta
+        for _ in 0..2 { gyrase.search_command.index(index_args("/l.gyr"), mut out)? }
+        assert gyrase.search.load("/l.gyr", 1)?.len() == 1
+    }
+}
+
 test "a damaged prepared library is refused, wherever the damage is" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/l.fa", b">one\nACDEFGH\n>two\nWWW\n".to_vec())?
         gyrase.search.load("/l.fa", 1)?.write_index("/l.gyr")?
         let good = std.sys.Fs.read("/l.gyr")?
         let refused = 0u64
-        for n in 32..good.len() {
+        for n in 8..good.len() {
             std.sys.Fs.write("/bad.gyr", good[0..n].to_vec())?
             refused += try { let _ = gyrase.search.load("/bad.gyr", 2)?; 0u64 } catch { gyrase.stream.Broken { .. } => 1, _ => ? }
         }
-        assert refused == good.len() - 32
-        // A changed byte is refused or read as another library, but never crashes. 6 bytes of names and 12 of
-        // residues, padding included, may hold anything a name or a residue can be.
-        for at in 8..good.len() { for v in [0u8, 1, 25, 255] {
+        assert refused == good.len() - 8
+        // A residue that turned into another one would change answers without a word, so every flipped bit counts.
+        for at in 8..good.len() { for bit in 0..8u8 {
             let bad = good.clone()
-            bad[at] = v
+            bad[at] ^= 1u8 << bit
             std.sys.Fs.write("/bad.gyr", bad)?
-            let read = try { let l = gyrase.search.load("/bad.gyr", 2)?; l.arrange(); l.len() } catch { gyrase.stream.Broken { .. } => 0, _ => ? }
-            assert read <= 2
+            assert try { let _ = gyrase.search.load("/bad.gyr", 2)?; false } catch { gyrase.stream.Broken { .. } => true, _ => ? }
         } }
+        let twice = good.clone()
+        for b in good { twice.push(b) }
+        std.sys.Fs.write("/bad.gyr", twice)?
+        assert try { let _ = gyrase.search.load("/bad.gyr", 2)?; false } catch { gyrase.stream.Broken { .. } => true, _ => ? }
     }
 }
 
@@ -772,4 +810,13 @@ test "a share that lands on a whole number means that number" {
     assert gyrase.prune.at_least(0.0, 9) == 0
     assert gyrase.prune.at_least(1.0, 199999) == 199999
     for n in 1..2000u64 { for p in 0..101u64 { assert gyrase.prune.at_least(p.to_f64() / 100.0, n) == (n * p + 99) / 100 } }
+}
+
+test "a file of another kind is named in the error" {
+    for (data, word) in [("LOCUS       NP_000508  142 aa\n", "GenBank"), ("<!DOCTYPE html>\n", "web page"), ("{\\rtf1\\ansi", "plain text"),
+        ("HEADER    OXYGEN TRANSPORT\n", "PDB"), ("MVLSPADKTNVKAAWGKVGAHAGEYGAEAL\nERM\n", "a name before it"), ("CLUSTAL W (1.83)\n", "trim")] {
+        let bytes: [u8] = data
+        let why = try { let _ = gyrase.fastx.open(bytes)?; "" } catch { gyrase.fastx.Bad { why, .. } => why }
+        assert why.contains(word)
+    }
 }

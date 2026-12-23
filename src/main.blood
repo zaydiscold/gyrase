@@ -20,6 +20,10 @@ pub struct RevcompArgs {
 pub struct TranslateArgs {
     @cli.Command(short: "f", help: "Reading frame: 1, 2, 3, or 6 for all six", default: "1")
     frame: u64,
+    @cli.Command(short: "T", help: "Genetic code by its NCBI number: 1 standard, 2 vertebrate mitochondria, 11 bacteria, ...", default: "1")
+    table: u64,
+    @cli.Command(help: "The sequences are whole genes: write M for a start codon like GTG at their beginning, as cells do")
+    genes: bool,
     @cli.Command(short: "w", help: "Letters per line, 0 for one line", default: "60")
     width: u64,
     @cli.Command(positional: true, help: "Nucleotide FASTA or FASTQ file")
@@ -184,6 +188,8 @@ fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     if a.frame != 6 && (a.frame < 1 || a.frame > 3) { fail gyrase.command.Refused { why: "--frame must be 1, 2, 3 or 6" } }
+    if a.genes && a.frame != 1 { fail gyrase.command.Refused { why: "--genes goes with --frame 1" } }
+    let code = gyrase.dna.Code.numbered(a.table)?
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()
     let reader = gyrase.stream.Reader.new(input, a.file)?
@@ -194,14 +200,18 @@ fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
     while reader.next(input, mut rec)? {
         if a.frame != 6 {
             aa.clear()
-            gyrase.dna.translate(rec.seq, a.frame - 1, mut aa)
+            code.translate(rec.seq, a.frame - 1, mut aa)
+            if a.genes && code.starts_with(rec.seq) {
+                let first = aa.slice_mut(0, 1)
+                first[0] = 'M'
+            }
             gyrase.fastx.write_fasta(rec.name, aa, a.width, mut out)
         } else {
             rc.clear()
             gyrase.dna.reverse_complement(rec.seq, mut rc)
             for f in 0..6u64 {
                 aa.clear()
-                if f < 3 { gyrase.dna.translate(rec.seq, f, mut aa) } else { gyrase.dna.translate(rc, f - 3, mut aa) }
+                if f < 3 { code.translate(rec.seq, f, mut aa) } else { code.translate(rc, f - 3, mut aa) }
                 name.clear()
                 name.push_bytes(rec.id())
                 name.push_str(if f < 3 { "_frame=${f + 1}" } else { "_frame=-${f - 2}" })
@@ -278,12 +288,14 @@ fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
         if gyrase.protein.measure(rec.seq) is .Some(p) {
             out.push_str("\t${p.length}\t")
             out.push_str(std.text.fmt_f64_fixed(p.mass, 2))
-            out.push_byte('\t')
-            out.push_str(std.text.fmt_f64_fixed(p.pi, 3))
-            out.push_byte('\t')
-            out.push_str(std.text.fmt_f64_fixed(p.charge7, 3))
-            out.push_byte('\t')
-            out.push_str(std.text.fmt_f64_fixed(p.gravy, 4))
+            if p.rare { out.push_str("\tNA\tNA\tNA") } else {
+                out.push_byte('\t')
+                out.push_str(std.text.fmt_f64_fixed(p.pi, 3))
+                out.push_byte('\t')
+                out.push_str(std.text.fmt_f64_fixed(p.charge7, 3))
+                out.push_byte('\t')
+                out.push_str(std.text.fmt_f64_fixed(p.gravy, 4))
+            }
             out.push_str("\t${p.e280}\t${p.e280_bridged}\n")
         } else {
             out.push_str("\t${rec.seq.len()}\tNA\tNA\tNA\tNA\tNA\tNA\n")
@@ -325,7 +337,9 @@ fn complain(text: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     try {
-        let c = cli.parse<Command>(std.os.args())?
+        let words = std.os.args()
+        if words.len() < 2 { words.push("--help") }
+        let c = cli.parse<Command>(words)?
         provide { std.tasks.PoolTasks, gyrase.gpu.Metal } { run(c, mut out)? }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
         0

@@ -32,6 +32,18 @@ test "PHYLIP letters may follow each other or come in blocks" {
         assert seen("2 4\na AC\nc TT\n\na GT\nc --\n")? == "a=ACGT c=TT-- "
         assert seen("2 4\nabcdefghijACGT\nklmnopqrstTT--\n")? == "abcdefghij=ACGT klmnopqrst=TT-- "
         assert seen("2 12\na ACGT ACGT ACGT\nc TTTT TTTT TTTT\n")? == "a=ACGTACGTACGT c=TTTTTTTTTTTT "
+        // Names of ten characters that hold spaces, as in the examples of PHYLIP itself.
+        assert seen("2 4\nM. secunduACGT\nCalippus  TT--\n")? == "M. secundu=ACGT Calippus=TT-- "
+        assert seen("2 4\nB. virginiAC GT\nBaluchitheTT --\n")? == "B. virgini=ACGT Baluchithe=TT-- "
+        assert seen("2 4\nM. secunduAC\nCalippus  TT\n\nGT\n--\n")? == "M. secundu=ACGT Calippus=TT-- "
+        assert !seen("2 4\nM. secundéACGT\nCalippus  TT--\n")?.contains("=")
+    }
+}
+
+test "a NEXUS name is the same with spaces in quotes and with underscores" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert seen("#NEXUS\nmatrix\n'Homo sapiens' AC\nPan_paniscus GT\n\nHomo_sapiens A\n'Pan paniscus' C\n;\n")?
+            == "Homo sapiens=ACA Pan_paniscus=GTC "
     }
 }
 

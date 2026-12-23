@@ -47,7 +47,28 @@ pub fn open(data: [u8]) -> Cursor fails { Bad } {
     if at >= data.len() { return Cursor { at, count: 0, format: .Fasta } }
     if data[at] == '>' { return Cursor { at, count: 0, format: .Fasta } }
     if data[at] == '@' { return Cursor { at, count: 0, format: .Fastq } }
-    fail Bad { record: 1, why: "expected '>' (FASTA) or '@' (FASTQ) at the start" }
+    fail Bad { record: 1, why: "expected '>' (FASTA) or '@' (FASTQ) at the start${other(data[at..])}" }
+}
+
+/// What a file that is neither FASTA nor FASTQ looks like: the files people have next to their FASTA.
+fn other(data: [u8]) -> str {
+    let kinds = [
+        ("LOCUS ", "a GenBank file; its database has it as FASTA too"), ("ID   ", "an EMBL or UniProt entry; its database has it as FASTA too"),
+        ("HEADER ", "a PDB structure; the PDB has its sequence as FASTA too"), ("data_", "an mmCIF structure; the PDB has its sequence as FASTA too"),
+        ("<", "a web page"), ("{\\rtf", "a rich text document; save it as plain text"), ("PK\x03\x04", "a zip file or an Office document"),
+        ("BAM\x01", "a BAM file; `samtools fastq` turns it into FASTQ"), ("CRAM", "a CRAM file; `samtools fastq` turns it into FASTQ"),
+        ("CLUSTAL", "an alignment; `gyrase trim --method none` turns it into FASTA"), ("# STOCKHOLM", "an alignment; `gyrase trim --method none` turns it into FASTA"),
+        ("#NEXUS", "an alignment; `gyrase trim --method none` turns it into FASTA"),
+    ]
+    for (start, kind) in kinds {
+        let bytes: [u8] = start
+        if data.len() >= bytes.len() && data[0..bytes.len()] == bytes { return ". This is $kind" }
+    }
+    for i in 0..std.num.min(data.len(), 30) {
+        let b = data[i] | 32
+        if (b < 'a' || b > 'z') && data[i] != '\n' && data[i] != '\r' && data[i] != '*' && data[i] != '-' { return "" }
+    }
+    ". If this is a sequence, put a line with > and a name before it"
 }
 
 /// The first position from `from` that is not a space, tab or line end.
@@ -171,6 +192,20 @@ pub fn step(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fa
     .Got
 }
 
+/// Where the letters of a line begin when it was pasted from GenBank or UniProt, where a line starts with the
+/// position of its first letter. Lines of numbers alone stay as they are.
+@inline
+fn after_number(data: [u8], from: u64, end: u64) -> u64 {
+    if from == end || data[from] > '9' { return from }
+    let at = from
+    while at < end && (data[at] == ' ' || data[at] == '\t') { at += 1 }
+    let digits = at
+    while at < end && data[at] >= '0' && data[at] <= '9' { at += 1 }
+    if at == digits || at == end || (data[at] != ' ' && data[at] != '\t') { return from }
+    while at < end && (data[at] == ' ' || data[at] == '\t') { at += 1 }
+    if at < end && (data[at] | 0x20) >= 'a' && (data[at] | 0x20) <= 'z' { at } else { from }
+}
+
 /// The sequence lines of a FASTA record, up to the next '>' or the end.
 fn sequence(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fails { Bad } {
     let at = cur.at
@@ -181,7 +216,8 @@ fn sequence(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fa
             cur.at = s
             return .More
         }
-        rec.seq.push_bytes(data[s..trim_end(data, s, e)])
+        let end = trim_end(data, s, e)
+        rec.seq.push_bytes(data[after_number(data, s, end)..end])
     }
     cur.at = at
     if at >= data.len() && !last { return .More }

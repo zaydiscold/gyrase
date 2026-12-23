@@ -1,0 +1,5 @@
+biopython==1.89
+clipkit==2.17.0
+pysam==0.24.1
+pytrimal==0.8.5
+umi_tools==1.1.6

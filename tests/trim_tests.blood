@@ -106,7 +106,7 @@ test "codons follow their amino acids, and a gene that encodes something else is
         a.add(b"one first", b"M-FU")?
         a.add(b"two", b"MWX-")?
         std.sys.Fs.write("/genes.fa", b">two\nGTGTGGTTTTAA\n>extra\nA\n>one\nATGTTTTGA\n".to_vec())?
-        let g = Genes.load("/genes.fa", a)?
+        let g = Genes.load("/genes.fa", a, gyrase.dna.Code.numbered(1)?)?
         let line = std.bytes.Bytes.new()
         g.cut(a, 0, [0, 1, 3], mut line)
         assert line == b"ATG---TGA"
@@ -117,8 +117,14 @@ test "codons follow their amino acids, and a gene that encodes something else is
             ">one\nATGTTTTGA\n>one\nATGTTTTGA\n>two\nATGTGGTTT\n", ">one\nATGTTTTGA\n>two\nATGTGGTTTTTT\n"] {
             let bytes: [u8] = bad
             std.sys.Fs.write("/bad.fa", bytes.to_vec())?
-            let refused = try { let _ = Genes.load("/bad.fa", a)?; false } catch { gyrase.stream.Broken { .. } => true, _ => ? }
+            let refused = try { let _ = Genes.load("/bad.fa", a, gyrase.dna.Code.numbered(1)?)?; false } catch { gyrase.stream.Broken { .. } => true, _ => ? }
             assert refused
         }
+        // In vertebrate mitochondria TGA is W, and a gene may end within its stop codon.
+        let mito = gyrase.prune.Alignment.new()
+        mito.add(b"m", b"MW")?
+        std.sys.Fs.write("/mito.fa", b">m\nATATGATA\n".to_vec())?
+        assert try { let _ = Genes.load("/mito.fa", mito, gyrase.dna.Code.numbered(1)?)?; false } catch { gyrase.stream.Broken { .. } => true, _ => ? }
+        let _ = Genes.load("/mito.fa", mito, gyrase.dna.Code.numbered(2)?)?
     }
 }

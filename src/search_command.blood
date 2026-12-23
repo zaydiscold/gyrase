@@ -41,6 +41,11 @@ pub struct IndexArgs {
 pub fn index(a: IndexArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    // `gyrase index *.fa` would otherwise replace the second file.
+    if a.to == "-" { fail gyrase.command.Refused { why: "index writes a file, not standard output" } }
+    if std.sys.Fs.exists(a.to)? && (std.sys.Fs.stat(a.to)?.kind != .File || !gyrase.search.is_prepared(a.to)?) {
+        fail gyrase.command.Refused { why: "${a.to} exists and is not a prepared library, so it will not be overwritten" }
+    }
     let l = gyrase.search.load(a.library, gyrase.command.threads(a.threads))?
     try { l.write_index(a.to)? } catch {
         gyrase.search.TooLong { .. } => fail gyrase.command.Refused { why: "the names in ${a.library} are too long to index" },
@@ -104,6 +109,15 @@ fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn seconds(clock: std.time.Timer) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed(clock.elapsed_ns().to_f64() / 1.0e9, 3) }
 
+/// The query with X for the letters that BLOSUM62 lacks. The library holds X for them too, so that a protein with
+/// selenocysteine is identical to itself.
+fn as_scored(seq: [u8]) -> Vec<u8> {
+    let classes = gyrase.align.class_table()
+    let out = Vec.with_capacity<u8>(seq.len())
+    for c in seq { out.push(if gyrase.align.ALPHABET[classes[c.to_u64()].to_u64()] == 'X' { 'X' } else { c }) }
+    out
+}
+
 /// Hits whose alignments are worked out together.
 const GROUP: u64 = 256
 
@@ -112,13 +126,14 @@ fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.
     needs { std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.align.TooBig } {
     let from = 0u64
+    let query = as_scored(q.seq)
     while from < hits.len() {
         let some = hits[from..std.num.min(from + GROUP, hits.len())]
         from += some.len()
         let ways: Vec<Option<gyrase.align.Alignment>> = []
         if form != .Scores {
             ways = std.tasks.par_map_dynamic(some, 1) { hit =>
-                try { .Some(gyrase.align.align(q.seq, library.residues(hit.entry), gyrase.align.PROTEIN)?) } catch { gyrase.align.TooBig { .. } => .None }
+                try { .Some(gyrase.align.align(query, library.residues(hit.entry), gyrase.align.PROTEIN)?) } catch { gyrase.align.TooBig { .. } => .None }
             }
         }
         for k in 0..some.len() {
@@ -133,7 +148,7 @@ fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.
                     .View => {
                         out.push_str("${std.text.from_utf8_lossy(q.id())} and ${std.text.from_utf8_lossy(id)}\n")
                         out.push_str("score ${hit.score}, ${std.text.fmt_f64_fixed(gyrase.statistics.bits(hit.score), 1)} bits, E-value ${std.text.fmt_f64_sci(chance, 2)}, ${w.same} of ${w.columns} columns identical (${gyrase.command.percent(w.same, w.columns)}%)\n\n")
-                        gyrase.view.draw(q.seq, library.residues(hit.entry), w, true, mut out)
+                        gyrase.view.draw(query, library.residues(hit.entry), w, true, mut out)
                     },
                     _ => {
                         scores(q.id(), id, hit.score, chance, mut out)

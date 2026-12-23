@@ -8,15 +8,18 @@ pub fn Method.word(m: Method) -> str {
     match m { .Directional => "directional", .Cluster => "cluster", .Adjacency => "adjacency", .Unique => "unique", .Percentile => "percentile" }
 }
 
-/// Three bits per base keep N distinct. Numeric order matches byte order for equal lengths.
+/// What a barcode may hold. The three marks join the two halves of a double barcode. In the order of their bytes,
+/// so that codes of three bits for each sort like the text.
+const LETTERS: [u8; 8] = b"+-ACGNT_"
+
 pub fn encode(s: [u8]) -> u64 fails { gyrase.umi.bam.Bad } {
-    if s.len() == 0 || s.len() > 21 { fail gyrase.umi.bam.Bad { why: "the UMI has to be 1 to 21 letters, after the last _ of the name" } }
+    if s.len() == 0 || s.len() > 21 { fail gyrase.umi.bam.Bad { why: "the read name has to end in a UMI of 1 to 21 letters" } }
     let x = 0u64
     for b in s {
         x <<= 3
         match b {
-            'A' => {}, 'C' => x += 1, 'G' => x += 2, 'N' => x += 3, 'T' => x += 4,
-            _ => fail gyrase.umi.bam.Bad { why: "the UMI, after the last _ of the name, holds another letter than A, C, G, T and N" },
+            '+' => {}, '-' => x += 1, 'A' => x += 2, 'C' => x += 3, 'G' => x += 4, 'N' => x += 5, 'T' => x += 6, '_' => x += 7,
+            _ => fail gyrase.umi.bam.Bad { why: "the UMI at the end of the read name holds another letter than A, C, G, T and N" },
         }
     }
     x
@@ -24,7 +27,7 @@ pub fn encode(s: [u8]) -> u64 fails { gyrase.umi.bam.Bad } {
 
 pub fn decode(x: u64, length: u64) -> str {
     let b: Vec<u8> = []
-    for i in 0..length { b.push(b"ACGNT"[(x >> (3*(length-1-i))) & 7]) }
+    for i in 0..length { b.push(LETTERS[(x >> (3*(length-1-i))) & 7]) }
     std.text.from_utf8_lossy(b)
 }
 
@@ -74,7 +77,7 @@ fn neighbors(g: Group, i: u64, length: u64, mut out: Vec<u64>) {
         for k in 0..length {
             let shift = 3*k
             let old = (x >> shift) & 7
-            for b in 0..5u64 {
+            for b in 0..8u64 {
                 if b == old { continue }
                 if g.index.lookup(x ^ ((old ^ b) << shift)) is .Some(j) { out.push(j) }
             }
@@ -172,7 +175,8 @@ test "directional chain, lexical tie and N" {
     assert g.select(.Directional, 3)[0].total == 9
     assert g.select(.Adjacency, 3).len() == 2
     assert g.select(.Unique, 3).len() == 3
-    assert decode(encode(b"TNGCA")?, 5) == "TNGCA"
+    assert decode(encode(b"TNGCA")?, 5) == "TNGCA" && decode(encode(b"AC+GT-N_")?, 8) == "AC+GT-N_"
+    for i in 1..8u64 { assert encode([LETTERS[i - 1], 'T'])? < encode([LETTERS[i], 'A'])? }
 }
 
 test "first MAPQ tie always replaces, including after upgrade" {

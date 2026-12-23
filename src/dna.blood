@@ -66,9 +66,66 @@ fn count_two(seq: [u8], a: u8, b: u8) -> u64 {
     total
 }
 
-/// Standard genetic code (NCBI table 1) indexed by first*16 + second*4 + third, A C G T = 0 1 2 3.
-/// Table 11 (bacteria) assigns the same amino acids; only its start codons differ.
-pub const CODE: [u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF"
+struct Row { table: u64, amino: [u8; 64], starts: str }
+
+/// The genetic codes under the numbers that NCBI gives them, codons in the order T C A G. In tables 27, 28 and 31
+/// some codons mean an amino acid inside a gene and stop at its end; here they are the amino acid.
+const CODES: [Row; 27] = [
+    Row { table: 1, amino: b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "TTG CTG ATG" }, // standard
+    Row { table: 2, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG", starts: "ATT ATC ATA ATG GTG" }, // vertebrate Mitochondrial
+    Row { table: 3, amino: b"FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATA ATG GTG" }, // yeast Mitochondrial
+    Row { table: 4, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "TTA TTG CTG ATT ATC ATA ATG GTG" }, // mold Mitochondrial
+    Row { table: 5, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG", starts: "TTG ATT ATC ATA ATG GTG" }, // invertebrate Mitochondrial
+    Row { table: 6, amino: b"FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // ciliate Nuclear
+    Row { table: 9, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG", starts: "ATG GTG" }, // echinoderm Mitochondrial
+    Row { table: 10, amino: b"FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // euplotid Nuclear
+    Row { table: 11, amino: b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "TTG CTG ATT ATC ATA ATG GTG" }, // bacterial
+    Row { table: 12, amino: b"FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "CTG ATG" }, // alternative Yeast Nuclear
+    Row { table: 13, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG", starts: "TTG ATA ATG GTG" }, // ascidian Mitochondrial
+    Row { table: 14, amino: b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG", starts: "ATG" }, // alternative Flatworm Mitochondrial
+    Row { table: 15, amino: b"FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Blepharisma Macronuclear
+    Row { table: 16, amino: b"FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Chlorophycean Mitochondrial
+    Row { table: 21, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG", starts: "ATG GTG" }, // trematode Mitochondrial
+    Row { table: 22, amino: b"FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Scenedesmus obliquus Mitochondrial
+    Row { table: 23, amino: b"FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATT ATG GTG" }, // Thraustochytrium Mitochondrial
+    Row { table: 24, amino: b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG", starts: "TTG CTG ATG GTG" }, // Pterobranchia Mitochondrial
+    Row { table: 25, amino: b"FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "TTG ATG GTG" }, // Candidate Division SR1
+    Row { table: 26, amino: b"FFLLSSSSYY**CC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "CTG ATG" }, // Pachysolen tannophilus Nuclear
+    Row { table: 27, amino: b"FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Karyorelict Nuclear
+    Row { table: 28, amino: b"FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Condylostoma Nuclear
+    Row { table: 29, amino: b"FFLLSSSSYYYYCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Mesodinium Nuclear
+    Row { table: 30, amino: b"FFLLSSSSYYEECC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Peritrich Nuclear
+    Row { table: 31, amino: b"FFLLSSSSYYEECCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "ATG" }, // Blastocrithidia Nuclear
+    Row { table: 32, amino: b"FFLLSSSSYY*WCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", starts: "TTG CTG ATT ATC ATA ATG GTG" }, // Balanophoraceae Plastid
+    Row { table: 33, amino: b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG", starts: "TTG CTG ATG GTG" }, // Cephalodiscidae Mitochondrial
+]
+
+/// A genetic code, indexed by first*16 + second*4 + third with A C G T = 0 1 2 3.
+pub struct Code { amino: [u8; 64], starts: [bool; 64] }
+
+/// The code with this number at NCBI, 1 for the standard one.
+pub fn Code.of(table: u64) -> Option<Code> {
+    for row in CODES {
+        if row.table != table { continue }
+        let code = Code { amino: [0; 64], starts: [false; 64] }
+        for i in 0..64u64 { code.amino[place(b"TCAG"[i / 16], b"TCAG"[i / 4 % 4], b"TCAG"[i % 4])] = row.amino[i] }
+        let s = std.bytes.of_str(row.starts)
+        let at = 0u64
+        while at + 3 <= s.len() { code.starts[place(s[at], s[at + 1], s[at + 2])] = true; at += 4 }
+        return .Some(code)
+    }
+    .None
+}
+
+/// [[Code.of]] for a number that a user typed.
+pub fn Code.numbered(table: u64) -> Code fails { gyrase.command.Refused } {
+    let .Some(code) = Code.of(table) else {
+        fail gyrase.command.Refused { why: "NCBI has no genetic code $table: it has 1 to 6, 9 to 16 and 21 to 33" }
+    }
+    code
+}
+
+fn place(a: u8, b: u8, c: u8) -> u64 { (code2(a) * 16 + code2(b) * 4 + code2(c)).to_u64() }
 
 /// The set of bases an IUPAC letter stands for, as bits A=1 C=2 G=4 T=8. Zero if it is not one.
 pub fn base_set(b: u8) -> u8 {
@@ -82,7 +139,7 @@ pub fn base_set(b: u8) -> u8 {
 
 /// Translates one codon. An ambiguous codon still gives its amino acid when every reading
 /// agrees, `B`/`Z`/`J` for the D/N, E/Q and I/L pairs, and `X` otherwise.
-pub fn codon(a: u8, b: u8, c: u8) -> u8 {
+pub fn Code.codon(code: Code, a: u8, b: u8, c: u8) -> u8 {
     let sa = base_set(a)
     let sb = base_set(b)
     let sc = base_set(c)
@@ -90,7 +147,7 @@ pub fn codon(a: u8, b: u8, c: u8) -> u8 {
     let stop = false
     for i in 0..64u64 {
         if (sa >> (i / 16).to_u8()) & 1 == 1 && (sb >> (i / 4 % 4).to_u8()) & 1 == 1 && (sc >> (i % 4).to_u8()) & 1 == 1 {
-            let aa = CODE[i]
+            let aa = code.amino[i]
             if aa == '*' { stop = true } else { seen = seen | (1u32 << (aa - 'A').to_u32()) }
         }
     }
@@ -107,17 +164,23 @@ pub fn codon(a: u8, b: u8, c: u8) -> u8 {
 
 fn bit(aa: u8) -> u32 { 1u32 << (aa - 'A').to_u32() }
 
+/// Whether these three letters are a codon that can start a gene.
+pub fn Code.starts_with(code: Code, seq: [u8]) -> bool {
+    if seq.len() < 3 || (code2(seq[0]) | code2(seq[1]) | code2(seq[2])) > 3 { return false }
+    code.starts[place(seq[0], seq[1], seq[2])]
+}
+
 /// Appends the translation of `seq` starting at `offset`. A trailing partial codon is dropped.
-pub fn translate(seq: [u8], offset: u64, mut out: std.bytes.Bytes) {
+pub fn Code.translate(code: Code, seq: [u8], offset: u64, mut out: std.bytes.Bytes) {
     let i = offset
     while i + 3 <= seq.len() {
         let a = code2(seq[i])
         let b = code2(seq[i + 1])
         let c = code2(seq[i + 2])
         if (a | b | c) < 4 {
-            out.push_byte(CODE[(a * 16 + b * 4 + c).to_u64()])
+            out.push_byte(code.amino[(a * 16 + b * 4 + c).to_u64()])
         } else {
-            out.push_byte(codon(seq[i], seq[i + 1], seq[i + 2]))
+            out.push_byte(code.codon(seq[i], seq[i + 1], seq[i + 2]))
         }
         i += 3
     }

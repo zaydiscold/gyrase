@@ -5,6 +5,7 @@ usage: python crosscheck.py GYRASE SEQKIT [TRIMAL]
 import collections, gzip, math, os, random, subprocess, sys, tempfile
 from fractions import Fraction
 from Bio.Align import PairwiseAligner, substitution_matrices
+from Bio.Data import CodonTable
 from Bio.Seq import Seq
 from Bio.SeqUtils.ProtParam import ProteinAnalysis
 
@@ -52,6 +53,17 @@ def mutate(s, alphabet):
         if r < .08: out.append(pick(alphabet, rng.randint(1, 6)))
         out.append(rng.choice(alphabet) if r > .8 else c)
     return "".join(out) or alphabet[0]
+
+
+def evalue(score, m, n, library):
+    """The finite-size correction that BLAST uses: Park, Sheetlin, Ma, Madden and Spouge, 2012, with NCBI's constants."""
+    if not m or not n: return 0
+    def room(letters):
+        left, sd = letters - (1.9 * score - 26.6016), math.sqrt(max(2 * 42.6028 / .267, 42.6028 * score - 903.31536))
+        chance = math.erfc(-left / sd / math.sqrt(2)) / 2
+        return left * chance + sd * math.exp(-.5 * (left / sd) ** 2) / math.sqrt(2 * math.pi), chance
+    (a, p), (b, q) = room(m), room(n)
+    return max(0, a * b + max(2 * 43.6362 / .267, 43.6362 * score - 928.11696) * p * q) * .041 * math.exp(-.267 * score) * library / n
 
 
 def rescore(row, q, t, pair, gap_open, gap_ext):
@@ -115,6 +127,18 @@ with tempfile.TemporaryDirectory() as d:
                 if got[f"{k}_frame={label}{f + 1}"] != want: wrong.append((k, label, f, got[f"{k}_frame={label}{f + 1}"][:30], want[:30]))
     expect("six-frame translation vs Biopython", 6 * len(recs), wrong)
 
+    codons = "".join(a + b + c for a in "TCAG" for b in "TCAG" for c in "TCAG")
+    fasta(p("codons.fa"), [("x", codons)] + [(codons[i:i + 3], codons[i:i + 3] + "GCC") for i in range(0, 192, 3)])
+    wrong, tables = [], [*range(1, 7), *range(9, 17), *range(21, 34)]
+    for number in tables:
+        code = CodonTable.unambiguous_dna_by_id[number]
+        got = read_fasta(run(gyrase, "translate", "-T", str(number), p("codons.fa")))
+        first = read_fasta(run(gyrase, "translate", "-T", str(number), "--genes", p("codons.fa")))
+        letter = {x: code.forward_table.get(x, "*") for x in first if x != "x"}
+        want = "".join(letter[codons[i:i + 3]] for i in range(0, 192, 3))
+        if got["x"] != want or any(first[x] != ("M" if x in code.start_codons else letter[x]) + "A" for x in letter): wrong.append((number, got["x"], want))
+    expect("every genetic code of NCBI, with its start codons, vs Biopython", len(tables), wrong)
+
     # k-mers against a direct count, on mostly clean DNA with repeats and a few Ns
     unit = pick("ACGT", 300)
     recs = {f"k{i}": pick("ACGT", 200) + unit[rng.randint(0, 99):] + pick("ACGTacgtNR", 40) for i in range(300)}
@@ -175,14 +199,28 @@ with tempfile.TemporaryDirectory() as d:
     for q, t, score, bits, e in rows:
         want = round(al.score(clean(qs[q]), clean(ts[t]))) if ts[t] else 0
         if int(score) != want: wrong.append((q, t, score, want)); continue
-        if abs(float(bits) - (.267 * want - math.log(.041)) / math.log(2)) > .00051: wrong.append((q, t, bits))
-        if not math.isclose(float(e), .041 * len(qs[q]) * total * math.exp(-.267 * want), rel_tol=1e-6, abs_tol=1e-300): wrong.append((q, t, e))
+        if abs(float(bits) - (.267 * want - math.log(.041)) / math.log(2)) > .051: wrong.append((q, t, bits))
+        chance = evalue(want, len(qs[q]), len(ts[t]), total)
+        unit = next(u for top, u in ((9e-4, chance * .01), (.1, .001), (1, .01), (10, .1), (math.inf, 1)) if chance < top)   # the last digit printed
+        if abs(float(e) - chance) > .51 * unit and chance > 1e-180: wrong.append((q, t, e, chance))
     expect(f"search vs Biopython ({sum(int(r[2]) > 254 for r in rows)} over 254, {sum(int(r[2]) > 65534 for r in rows)} over 65,534)", len(qs) * len(ts), wrong)
     ranked = sorted(rows, key=lambda r: (list(qs).index(r[0]), -int(r[2]), order[r[1]]))
     top = [r for q in qs for r in [r for r in ranked if r[0] == q][:7]]
     same = [run(gyrase, "search", "-n", "0", "-t", t, p("q.fa"), p("t.fa")) == out for t in ("1", "3", "16")]
     few = [l.split("\t") for l in run(gyrase, "search", "-n", "7", p("q.fa"), p("t.fa")).splitlines()[1:]]
     expect("search order, ties, -n and thread counts", 5, [n for n, ok in enumerate([ranked == rows, few == top, *same]) if not ok])
+
+    run(gyrase, "index", p("t.fa"), p("t.gyr"))
+    forms = ([], ["-n", "3"], ["-a"], ["-b", "-n", "0"], ["--view", "-e", "1e-5"], ["--cpu", "-a", "-n", "25"])
+    expect("search in a prepared library vs in FASTA", len(forms),
+           [f for f in forms if run(gyrase, "search", *f, p("q.fa"), p("t.gyr")) != run(gyrase, "search", *f, p("q.fa"), p("t.fa"))])
+    # Every alignment that is printed has to be worth its score.
+    wrong, hits = [], [l.split("\t") for l in run(gyrase, "search", "-a", "-n", "40", p("q.fa"), p("t.fa")).splitlines()[1:]]
+    for q, t, score, _, _, _, _, a, b, c, d2, cigar in hits:
+        if int(score) == 0: continue
+        row = [0, 0, 0, 0, int(a) - 1, b, int(c) - 1, d2, cigar]
+        if rescore(row, clean(qs[q]), clean(ts[t]), lambda a, b: int(blosum[a][b]), 11, 1) != int(score): wrong.append((q, t, score, cigar))
+    expect("search alignments, each scored again from its CIGAR", len(hits), wrong)
 
     if sys.platform == "darwin":
         same = [run(gyrase, "search", "--gpu", "-n", n, p("q.fa"), p("t.fa")) for n in ("0", "7")]

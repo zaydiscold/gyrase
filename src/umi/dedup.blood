@@ -4,7 +4,7 @@ namespace gyrase.umi
 
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(short: "I", help: "BAM file, sorted by position, with the UMI after the last _ of each read name")
+    @cli.Command(short: "I", help: "BAM file, sorted by position, with the UMI at the end of each read name")
     input: str,
     @cli.Command(short: "S", help: "BAM file to write")
     output: str,
@@ -14,6 +14,8 @@ pub struct Args {
     paired: bool,
     @cli.Command(help: "With --paired: do not look at the length of the fragment")
     ignore_tlen: bool,
+    @cli.Command(default: "_", help: "The character before the UMI. fastp writes a colon")
+    umi_separator: str,
     @cli.Command(default: "42", help: "Seed for the choice between equally good reads, at least 1")
     random_seed: u32,
     @cli.Command(help: "Start of the names of three tables about the UMIs, the same as those of UMI-tools")
@@ -31,7 +33,7 @@ struct Key { pos: i64, reverse: bool, tlen: i64 }
 struct Mate { name: str, tid: i64, pos: i64 }
 
 struct Scan {
-    groups: Map<Key,gyrase.umi.network.Group>, rng: gyrase.umi.random.Mt, method: gyrase.umi.network.Method,
+    groups: Map<Key,gyrase.umi.network.Group>, rng: gyrase.umi.random.Mt, method: gyrase.umi.network.Method, before: u8,
     stats: gyrase.umi.stats.Stats, length: u64, last: i64, frontier: i64, rank: Vec<u32>, kept: u32,
     names: Map<u64,Mate>, seconds: Map<Mate,u64>, pending: Map<Mate,bool>, backwards: u64,
 }
@@ -87,9 +89,9 @@ fn Scan.accept(mut s: Scan, a: Args, b: [u8], tid: i64, pos: i64) fails { gyrase
     }
     let end = 35 + b[12].to_u64()
     let start = end
-    while start > 36 && b[start-1] != '_' { start -= 1 }
+    while start > 36 && b[start-1] != s.before { start -= 1 }
     let code = try { gyrase.umi.network.encode(b[start..end])? } catch {
-        gyrase.umi.bam.Bad { why } => fail gyrase.umi.bam.Bad { why: "record ${id + 1}: $why" },
+        gyrase.umi.bam.Bad { why } => fail gyrase.umi.bam.Bad { why: "record ${id + 1}: $why, after ${a.umi_separator} (see --umi-separator)" },
     }
     if s.length == 0 { s.length = end-start }
     if s.length != end-start { fail gyrase.umi.bam.Bad { why: "record ${id + 1}: the UMI has ${end - start} letters and the ones before have ${s.length}" } }
@@ -125,7 +127,7 @@ fn decide(a: Args, method: gyrase.umi.network.Method) -> Scan
     let r = gyrase.umi.bam.Reader.new(workers(a))
     let _ = r.header(fd)?
     let s = Scan { groups: Map.new<Key,gyrase.umi.network.Group>(), rng: gyrase.umi.random.Mt.new(a.random_seed,true),
-        method, stats: gyrase.umi.stats.Stats.new(), length: 0, last: -1, frontier: std.i64.MIN, rank: [], kept: 0,
+        method, before: a.umi_separator.byte(0), stats: gyrase.umi.stats.Stats.new(), length: 0, last: -1, frontier: std.i64.MIN, rank: [], kept: 0,
         names: Map.new<u64,Mate>(), seconds: Map.new<Mate,u64>(), pending: Map.new<Mate,bool>(), backwards: 0 }
     let tid = -1i64
     loop {
@@ -201,6 +203,7 @@ pub fn run(a: Args)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     if a.random_seed == 0 { fail gyrase.command.Refused { why: "--random-seed must be at least 1" } }
+    if a.umi_separator.len() != 1 { fail gyrase.command.Refused { why: "--umi-separator is one character" } }
     if a.input == "-" || a.output == "-" { fail gyrase.command.Refused { why: "dedup reads its input twice, so --input and --output have to be files" } }
     if a.ignore_tlen && !a.paired { fail gyrase.command.Refused { why: "--ignore-tlen goes with --paired" } }
     try { deduplicate(a)? } catch {

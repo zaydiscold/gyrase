@@ -24,6 +24,8 @@ pub struct Args {
     letters: Letters,
     @cli.Command(help: "FASTA file of the coding DNA: writes its codons in place of the amino acids")
     cds: Option<str>,
+    @cli.Command(short: "T", help: "With --cds: the genetic code by its NCBI number, 2 for vertebrate mitochondria", default: "1")
+    table: u64,
     @cli.Command(help: "Format to write", default: "fasta")
     to: gyrase.formats.Format,
     @cli.Command(help: "File for a table of all columns and why each one went")
@@ -63,12 +65,11 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     let options = a.options()?
     if a.report is .Some(path) {
-        for used in [a.file.clone(), (a.cds ?? "").clone()] {
-            if std.path.normalize(used) == std.path.normalize(path) { fail gyrase.command.Refused { why: "--report would overwrite $used" } }
-        }
+        gyrase.command.spare(path, a.file)?
+        if a.cds is .Some(cds) { gyrase.command.spare(path, cds)? }
     }
     let aligned = gyrase.formats.read(a.file)?
-    let genes: Option<Genes> = if a.cds is .Some(path) { .Some(Genes.load(path, aligned)?) } else { .None }
+    let genes: Option<Genes> = if a.cds is .Some(path) { .Some(Genes.load(path, aligned, gyrase.dna.Code.numbered(a.table)?)?) } else { .None }
     let mask = choose(aligned, options, gyrase.command.threads(a.threads))
     let columns = mask.columns()
     if a.report is .Some(path) { mask.report(path)? }
@@ -114,7 +115,7 @@ fn Mask.report(m: Mask, path: str) needs { std.sys.Fs } fails { std.sys.IoError 
 struct Genes { codes: Vec<std.bytes.Bytes>, of: Vec<u64> }
 
 /// Finds the gene of every row by name and checks that it encodes the row.
-fn Genes.load(path: str, a: gyrase.prune.Alignment) -> Genes
+fn Genes.load(path: str, a: gyrase.prune.Alignment, code: gyrase.dna.Code) -> Genes
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
@@ -132,7 +133,7 @@ fn Genes.load(path: str, a: gyrase.prune.Alignment) -> Genes
     for row in 0..a.len() {
         let id = first_word(a.name(row))
         let .Some(at) = places.get_cloned(id) else { fail gyrase.stream.Broken { path: path.clone(), why: "there is no gene for $id" } }
-        if mismatch(a.row(row), g.codes[at]) is .Some(codon) {
+        if mismatch(a.row(row), g.codes[at], code) is .Some(codon) {
             fail gyrase.stream.Broken { path: path.clone(), why: "codon $codon of $id does not encode what the alignment has there" }
         }
         g.of.push(at)
@@ -146,14 +147,15 @@ fn first_word(name: [u8]) -> str {
     id.into_str_lossy()
 }
 
-/// The first codon, from 1, that is not the letter of the protein by the standard code. The gene may have a stop
-/// codon that the protein leaves out, start with another codon than ATG, and encode U and O by stop codons.
-fn mismatch(protein: [u8], gene: [u8]) -> Option<u64> {
+/// The first codon, from 1, that is not the letter of the protein. The gene may have a stop codon that the protein
+/// leaves out, or the first one or two letters of it as in mitochondria, where the rest is added later. It may start
+/// with another codon than ATG, and encode U and O by stop codons.
+fn mismatch(protein: [u8], gene: [u8], code: gyrase.dna.Code) -> Option<u64> {
     let at = 0u64
     for b in protein {
         if b == '-' || b == '.' { continue }
         if at + 3 > gene.len() { return .Some(at / 3 + 1) }
-        let made = gyrase.dna.codon(gene[at], gene[at + 1], gene[at + 2])
+        let made = code.codon(gene[at], gene[at + 1], gene[at + 2])
         let letter = if b >= 'a' && b <= 'z' { b - 32 } else { b }
         let fine = letter == made || letter == 'X' || letter == '?' || made == 'X' || (at == 0 && letter == 'M')
             || (made == '*' && (letter == 'U' || letter == 'O'))
@@ -161,7 +163,7 @@ fn mismatch(protein: [u8], gene: [u8]) -> Option<u64> {
         at += 3
     }
     let rest = gene.len() - at
-    if rest == 0 || (rest == 3 && gyrase.dna.codon(gene[at], gene[at + 1], gene[at + 2]) == '*') { .None } else { .Some(at / 3 + 1) }
+    if rest < 3 || (rest == 3 && code.codon(gene[at], gene[at + 1], gene[at + 2]) == '*') { .None } else { .Some(at / 3 + 1) }
 }
 
 fn Genes.cut(g: Genes, a: gyrase.prune.Alignment, row: u64, columns: [u64], mut out: std.bytes.Bytes) {
