@@ -40,7 +40,7 @@ gyrase never skips one that belongs on your list, and for hemoglobin it still an
 
 ## Start
 
-Download it for a Mac with Apple silicon, or take `gyrase-linux-x86_64` or `gyrase-linux-arm64` instead. It is one file of about two megabytes that needs nothing else.
+Download it for a Mac with Apple silicon (macOS 15 or newer), or take `gyrase-linux-x86_64` or `gyrase-linux-arm64` instead. It is one file of about two megabytes that needs nothing else.
 
 ```sh
 curl -fL https://github.com/zaydiscold/gyrase/releases/latest/download/gyrase-macos-arm64.tar.gz | tar xz
