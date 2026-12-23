@@ -8,12 +8,13 @@ Finding the most similar proteins among all 576,073 in Swiss-Prot, on an M4 Pro 
 
 | Tool | Checks every alignment | Hemoglobin (142 letters) | EGFR (1,210 letters) |
 |---|---|---|---|
-| **gyrase search** | yes | **0.40 s** | **2.22 s** |
-| Parasail 2.6.2 | yes | 2.05 s | 6.80 s |
-| ssearch36 (FASTA 36.3.8i) | yes | 2.68 s | 5.37 s |
-| BLAST 2.17.0 | no, it takes shortcuts | 0.36 s | 1.13 s |
+| **gyrase search --gpu** | yes | **0.19 s** | **0.84 s** |
+| **gyrase search** | yes | **0.25 s** | **1.97 s** |
+| Parasail 2.6.2 | yes | 1.84 s | 4.81 s |
+| ssearch36 (FASTA 36.3.8i) | yes | 2.64 s | 4.56 s |
+| BLAST 2.17.0 | no, it takes shortcuts | 0.34 s | 0.88 s |
 
-So 2.4 to 6.7 times faster than the other exact tools, and level with BLAST on short proteins. BLAST needs an
+So 2.3 to 10 times faster than the other exact tools on the processor, and 5 to 14 times on the GPU. BLAST needs an
 index built beforehand; the others read the plain FASTA file.
 
 Against [seqkit](https://github.com/shenwei356/seqkit), a fast and widely used toolkit written in Go, with identical output:
@@ -40,7 +41,7 @@ bin/gyrase align examples/hba_human.fa examples/globins.fa
 | `gyrase translate -f 6 FILE` | one reading frame or all six, standard genetic code |
 | `gyrase kmers -k 21 -n 20 FILE` | count k-mers on both strands, k up to 31 |
 | `gyrase align QUERY TARGETS` | best local match; `--global` for end to end, `--dna` for DNA |
-| `gyrase search QUERIES LIBRARY` | the most similar proteins in a library, exactly, on every core |
+| `gyrase search QUERIES LIBRARY` | the most similar proteins in a library, exactly, on every core; `--gpu` on a Mac |
 | `gyrase protein FILE` | mass, pI, charge at pH 7, hydropathy, absorbance at 280 nm |
 
 FASTA and FASTQ, plain or gzipped, or `-` for standard input. Files are read a piece at a time, so a file
@@ -60,6 +61,7 @@ old Mac line ends. A bgzip file without its end marker gets a warning.
 | `gyrase.kmer` | the k-mer table |
 | `gyrase.align` | affine-gap alignment, BLOSUM62 |
 | `gyrase.search` | exact protein search, 16 targets per instruction |
+| `gyrase.gpu` | the same search on an Apple GPU, through Metal |
 | `gyrase.protein` | protein properties |
 | `gyrase.stats` | file summaries |
 
@@ -75,7 +77,9 @@ uv run --with biopython python tools/awkward.py bin/gyrase /path/to/seqkit
 
 ## Limits
 
-- `search` holds the library in memory (about 550 MB for Swiss-Prot) and gives scores, not alignments; run
+- `--gpu` pays off above about 10 million letters; opening the GPU costs about 50 ms. A package that depends on
+  `gyrase` has to allow its native calls (`allow_ffi: true`), because of Metal.
+- `search` holds the library in memory (about 700 MB for Swiss-Prot) and gives scores, not alignments; run
   `align` on the hits for those. Its E-values skip BLAST's length correction, so they are a little larger.
   `U` (selenocysteine) and `O` count as `X`.
 - `align` is exact and uses one byte per cell, capped at 2 billion cells (about 44,000 by 44,000

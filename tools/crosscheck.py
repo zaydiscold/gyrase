@@ -183,6 +183,20 @@ with tempfile.TemporaryDirectory() as d:
     few = [l.split("\t") for l in run(gyrase, "search", "-n", "7", p("q.fa"), p("t.fa")).splitlines()[1:]]
     expect("search order, ties, -n and thread counts", 5, [n for n, ok in enumerate([ranked == rows, few == top, *same]) if not ok])
 
+    if sys.platform == "darwin":
+        same = [run(gyrase, "search", "--gpu", "-n", n, p("q.fa"), p("t.fa")) for n in ("0", "7")]
+        expect("search on the GPU vs the processor", 2, [n for n, ok in enumerate([same[0] == out, few == [l.split("\t") for l in same[1].splitlines()[1:]]]) if not ok])
+
+    # a file big enough to be read in pieces, against the same bytes through a pipe, which is read in order
+    fasta(p("few.fa"), [("q", pick(AA, 40))])
+    with open(p("big.fa"), "w", newline="") as f:
+        for i in range(9000):
+            seq = pick(AA, 6_000_000 if i == 4000 else rng.choice((0, 1, 60, 61, 1500)))
+            width, end = rng.choice((60, 80, 10**9)), rng.choice(("\n", "\r\n", "\n\n"))
+            f.write(f">b{i} >not a record{end}" + "".join(seq[k:k + width] + end for k in range(0, len(seq), width)))
+    piped = subprocess.run([gyrase, "search", "-n", "0", p("few.fa"), "-"], stdin=open(p("big.fa")), check=True, capture_output=True, text=True).stdout
+    expect(f"a {os.path.getsize(p('big.fa')) >> 20} MB library read in pieces vs in order", 9000, [] if piped == run(gyrase, "search", "-n", "0", p("few.fa"), p("big.fa")) and piped.count("\n") == 9001 else ["output differs"])
+
     # protein properties against Biopython
     prots = {f"p{i}": pick(AA, rng.randint(2, 600)) for i in range(500)}
     fasta(p("p.fa"), prots.items())

@@ -60,6 +60,8 @@ pub struct SearchArgs {
     top: u64,
     @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
     threads: u64,
+    @cli.Command(help: "Use the graphics processor (Apple silicon Macs)")
+    gpu: bool,
     @cli.Command(positional: true, help: "Protein FASTA; every sequence is a query")
     query: str,
     @cli.Command(positional: true, help: "Protein FASTA to search")
@@ -105,8 +107,8 @@ fn percent(part: u64, whole: u64) -> str {
 }
 
 fn run(c: Command, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, Refused } {
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gyrase.gpu.Metal }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.gpu.Unusable, Refused } {
     match c {
         .Stats { args: a } => stats(a, mut out)?,
         .Revcomp { args: a } => revcomp(a, mut out)?,
@@ -289,39 +291,50 @@ fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
 }
 
 fn search(a: SearchArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, gyrase.stream.Broken, Refused } {
-    let library = gyrase.search.Library.new()
-    let rec = gyrase.fastx.Record.new()
-    let lin = gyrase.stream.Input.open(a.library)?
-    defer lin.close()
-    let targets = gyrase.stream.Reader.new(lin, a.library)?
-    while targets.next(lin, mut rec)? {
-        try { library.add(rec.id(), rec.seq)? } catch {
-            gyrase.search.TooLong { letters } => fail Refused { why: "${a.library}: a sequence of $letters letters is over the limit of ${gyrase.search.MAX_LETTERS}" },
-        }
-    }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gyrase.gpu.Metal }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.gpu.Unusable } {
     // The pool runs one thread per core, however many are asked for.
     let threads = if a.threads == 0 { 256 } else { a.threads }
-    library.pack(threads)
     let qin = gyrase.stream.Input.open(a.query)?
     defer qin.close()
     let queries = gyrase.stream.Reader.new(qin, a.query)?
+    let q = gyrase.fastx.Record.new()
     out.push_str("query\ttarget\tscore\tbits\tevalue\n")
-    while queries.next(qin, mut rec)? {
-        let hits: Vec<gyrase.search.Hit> = library.search(rec.seq, a.top, threads)
-        for hit in hits {
-            out.push_bytes(rec.id())
-            out.push_byte('\t')
-            out.push_bytes(library.entries[hit.entry].id)
-            out.push_str("\t${hit.score}\t")
-            out.push_str(std.text.fmt_f64_fixed(gyrase.search.bits(hit.score), 3))
-            out.push_byte('\t')
-            out.push_str(std.text.fmt_f64_sci(gyrase.search.expected(hit.score, rec.seq.len(), library.letters), 6))
-            out.push_byte('\n')
-            if !flush_if_full(mut out)? { return }
+    if a.gpu {
+        let (gpu, library) = all { gyrase.gpu.open()?, gyrase.search.load(a.library, threads)? }
+        let loaded = gpu.load(mut library, threads)?
+        while queries.next(qin, mut q)? {
+            if !report(q, library, gpu.search(loaded, library, q.seq, a.top, threads)?, mut out)? { return }
         }
+        return
     }
+    let library = gyrase.search.load(a.library, threads)?
+    library.pack(threads)
+    while queries.next(qin, mut q)? {
+        if !report(q, library, library.search(q.seq, a.top, threads), mut out)? { return }
+    }
+}
+
+/// Writes one query's hits. False when the reader has gone away.
+fn report(q: gyrase.fastx.Record, library: gyrase.search.Library, hits: [gyrase.search.Hit], mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let last = -1i32
+    let tail = ""
+    for hit in hits {
+        if hit.score != last {
+            let bits = std.text.fmt_f64_fixed(gyrase.search.bits(hit.score), 3)
+            let chance = std.text.fmt_f64_sci(gyrase.search.expected(hit.score, q.seq.len(), library.letters), 6)
+            tail = "\t${hit.score}\t$bits\t$chance\n"
+            last = hit.score
+        }
+        out.push_bytes(q.id())
+        out.push_byte('\t')
+        out.push_bytes(library.id(hit.entry))
+        out.push_str(tail)
+        if !flush_if_full(mut out)? { return false }
+    }
+    true
 }
 
 fn complain(text: str) -> u8 needs { std.sys.Stdio } {
@@ -333,13 +346,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
     try {
         let c = cli.parse<Command>(std.os.args())?
-        provide { std.tasks.PoolTasks } { run(c, mut out)? }
+        provide { std.tasks.PoolTasks, gyrase.gpu.Metal } { run(c, mut out)? }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
         0
     } catch {
         gyrase.stream.Broken { path, why } => complain("$path: $why"),
         gyrase.align.TooBig { cells } => complain("alignment needs $cells cells, over the limit of ${gyrase.align.MAX_CELLS}"),
         Refused { why } => complain(why),
+        gyrase.gpu.Unusable { why } => complain(why),
         std.sys.IoError { kind, path } => complain("$path: ${std.text.show(kind)}"),
         u => cli.report(u),
     }

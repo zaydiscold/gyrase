@@ -387,3 +387,90 @@ test "search keeps the best hits and file order for ties" {
     let none: Vec<gyrase.search.Hit> = provide { std.tasks.PoolTasks } { library.search(b"", 0, 1) }
     assert none.len() == 6 && none[0].score == 0
 }
+
+test "a library read in pieces of any size is the same library" {
+    let file = b">one > two\r\nAA UU\n*\r\n>empty\n>three\nBZX\n\n>four\nWW\nW\n>five\nACD>EF\n>six\nK"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/l.fa", file.to_vec())?
+        let whole = gyrase.search.load("/l.fa", 2)?
+        assert whole.len() == 6 && whole.letters == 18
+        assert whole.id(0) == b"one" && whole.codes(0) == [0u8, 0, 22, 22, 23]
+        for size in 1..file.len() {
+            let .Some(l) = gyrase.search.load_pieces("/l.fa", size, 3)? else { assert false; return }
+            assert l.len() == whole.len() && l.letters == whole.letters
+            for i in 0..l.len() { assert l.id(i) == whole.id(i) && l.codes(i) == whole.codes(i) }
+        }
+    }
+}
+
+test "a damaged library is left to the reader that can name the record" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/bad.fa", b">a\nWWWW\n>b\nW\x01W\n>c\nW\n".to_vec())?
+        for size in 1..20u64 { assert gyrase.search.load_pieces("/bad.fa", size, 2)? is .None }
+        let why = try { let _ = gyrase.search.load("/bad.fa", 2)?; "" } catch { gyrase.stream.Broken { why, .. } => why, _ => ? }
+        assert why.starts_with("record 2:")
+    }
+}
+
+test "entries are ordered by length, then by place in the file" {
+    let l = gyrase.search.Library.new()
+    let long = Vec.filled<u8>(70000, 'W')
+    let longer = Vec.filled<u8>(70001, 'W')
+    l.add(b"t", b"AA")?
+    l.add(b"t", long)?
+    l.add(b"t", b"")?
+    l.add(b"t", b"AAAA")?
+    l.add(b"t", longer)?
+    l.add(b"t", b"AA")?
+    l.add(b"t", long)?
+    assert l.longest_first(0, 100000) == [4u64, 1, 6, 3, 0, 5, 2]
+    assert l.longest_first(1, 69999) == [3u64, 0, 5]
+    assert l.longest_first(70001, 100000) == [4u64]
+}
+
+test "half floats hold every score below the rerun limit" {
+    for v in 0..2049i32 { assert gyrase.gpu.half_value(gyrase.gpu.half_bits(v)) == v }
+    assert gyrase.gpu.half_bits(1) == 0x3C00 && gyrase.gpu.half_bits(-20) == 0xCD00 && gyrase.gpu.half_bits(-1) == 0xBC00
+}
+
+/// Pairs the GPU and the processor score differently, at every chain length. The library has empty,
+/// short, related and very long entries; the queries sit on both sides of a strip and score past 2,048.
+fn gpu_mismatches() -> u64 needs { gyrase.gpu.Metal, std.tasks.Tasks } fails { gyrase.gpu.Unusable, gyrase.search.TooLong } {
+    let seed = 7u64
+    let wrong = 0u64
+    for links in [0u64, 1, 2, 4, 8, 16, 32] {
+        let g = gyrase.gpu.open(links)?
+        let l = gyrase.search.Library.new()
+        for i in 0..120u64 { l.add(b"t", letters_from(mut seed, (i * i) % 211, if i % 3 == 0 { 3 } else { 24 }))? }
+        l.add(b"w", Vec.filled<u8>(300, 'W'))?
+        if links == 0 { l.add(b"beyond", Vec.filled<u8>(262145, 'W'))?; l.add(b"most", Vec.filled<u8>(262144, 'W'))? }
+        let loaded = g.load(mut l, 2)?
+        let on_gpu: Vec<Vec<gyrase.search.Hit>> = []
+        let queries: Vec<Vec<u8>> = []
+        for m in [0u64, 1, 200] { queries.push(Vec.filled<u8>(m, 'W')) }
+        for m in [15u64, 16, 17, 33, 600] { queries.push(letters_from(mut seed, m, if m == 600 { 3 } else { 24 })) }
+        for q in queries { on_gpu.push(g.search(loaded, l, q, 0, 2)?) }
+        l.pack(2)
+        for i in 0..queries.len() {
+            let hits: Vec<gyrase.search.Hit> = l.search(queries[i], 0, 2)
+            assert hits.len() == l.len() && on_gpu[i].len() == l.len()
+            for k in 0..hits.len() { if hits[k].entry != on_gpu[i][k].entry || hits[k].score != on_gpu[i][k].score { wrong += 1 } }
+        }
+    }
+    wrong
+}
+
+/// Letters from a small generator, so the test needs no random service.
+fn letters_from(mut seed: u64, n: u64, kinds: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        seed = (seed * 48271) % 2147483647
+        out.push(gyrase.align.ALPHABET[seed % kinds])
+    }
+    out
+}
+
+test "the GPU agrees with the processor at every chain length" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { gyrase.gpu.Metal, std.tasks.PoolTasks } { assert gpu_mismatches()? == 0 }
+}

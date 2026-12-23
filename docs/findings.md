@@ -25,11 +25,28 @@ Cause: the derive always writes a struct literal, so a tuple variant gets a fiel
 be encoded. Reported with a fix and tests as [blood#428](https://github.com/anomalyco/blood/issues/428).
 Blood takes issues, not outside pull requests.
 
+## Blood 0.0.19: its GPU package only simulates
+
+`blood pkg add gpu` works and a program using it builds and runs, but its only device is `Gpu.Sim`, which logs calls and
+never runs the shader. One that should double `1 2 3 4` gave back `1 2 3 4` without an error. Blood can send
+Objective-C messages itself (`@objc`), and the same shader through Metal gave `2 4 6 8`. `gpu.blood` works that way.
+
+## Blood 0.0.19: a Mac-only call must be guarded in its own function
+
+An `extern service` marked `@target(os: "macos")` keeps a Linux build from linking Mac code. But guarding the caller is not
+enough: with `if std.os.target() is .MacOs { g() }`, `blood build --target x86_64-unknown-linux-gnu` still says `foreign
+symbol ... is reachable` when the native call is inside `g`. The check has to stand in the function that makes the call.
+
 ## Exact protein search
 
 `gyrase search` scores the query against every sequence with Smith-Waterman, BLOSUM62 and gaps of 11 + length.
 Sixteen targets are scored at once with one byte per cell (Rognes 2011, doi:10.1186/1471-2105-12-221). Scores
 past 254 are redone eight at a time in 16 bits, and past 65,534 one at a time.
+
+`--gpu` does the same on the graphics processor. The query is cut into strips of 16 rows, and up to 32 GPU threads
+form a chain in which each hands its strip's bottom edge straight to the next, so little goes through memory. Scores
+are 16-bit floats, exact up to 2,048; from 2,016 up they are redone in 32-bit integers. Sequences over 262,144 letters
+go to the processor, so that no single step can freeze the screen.
 
 ### Is it right
 
@@ -38,22 +55,32 @@ past 254 are redone eight at a time in 16 bits, and past 65,534 one at a time.
   downloaded 22 December 2026) against native Parasail 2.6.2: 1,728,143 of 1,728,219 are equal. The other 76 are
   all proteins holding `U` or `O`, which Parasail scores by another convention. Biopython, given `X` for those
   letters, agrees with `gyrase` on all 76.
+- The GPU gives the same scores as the processor on all 1,728,219, and the same output byte for byte.
 
 ### Speed
 
-M4 Pro (10 fast and 4 slow cores), macOS 27.2.1, every rival a native ARM build (Bioconda, NCBI). Best of 5
-interleaved runs for hemoglobin (P69905) and of 4 for EGFR (P00533). Load average 35 and 72, so the
-machine was busy. Times include start-up and reading the library.
+M4 Pro (10 fast and 4 slow processor cores, 20 GPU cores), macOS 27.2.1, every rival a native ARM build (Bioconda,
+NCBI). Best of 6 interleaved runs for hemoglobin (P69905) and of 4 for EGFR (P00533), medians in brackets. The machine
+was busy (load average 30 and 97). Times include start-up and reading the library.
 
 | Tool | Hemoglobin: clock, processor | EGFR: clock, processor | Memory |
 |---|---|---|---|
-| gyrase | 0.40 s, 2.15 s | 2.22 s, 15.2 s | 542 MB |
-| gyrase, 1 thread | 1.81 s, 1.81 s | not run | 528 MB |
-| Parasail, 14 threads | 2.05 s, 9.21 s | 6.80 s, 37.1 s | 565 MB |
-| ssearch36, 10 threads | 2.68 s, 11.5 s | 5.37 s, 39.3 s | 384 MB |
-| blastp, 14 threads | 0.36 s, 1.03 s | 1.13 s, 5.12 s | 229 MB |
+| gyrase --gpu | 0.19 s (0.20), 0.45 s | 0.84 s (0.86), 0.46 s | 691 MB |
+| gyrase | 0.25 s (0.26), 2.23 s | 1.97 s (2.40), 16.5 s | 610 MB |
+| Parasail, 14 threads | 1.84 s (2.06), 9.32 s | 4.81 s (6.28), 38.2 s | 565 MB |
+| ssearch36, 10 threads | 2.64 s (2.78), 11.3 s | 4.56 s (6.29), 41.0 s | 384 MB |
+| blastp, 14 threads | 0.34 s (0.40), 1.00 s | 0.88 s (1.00), 5.08 s | 229 MB |
 
-Not quite equal work: ssearch36 also fits its own statistics and aligns the hits it prints. Parasail writes a line
+A second race of the three fastest at load 125 to 135 (best of 10 and of 8): hemoglobin 0.23 s on the GPU, 0.35 s on the
+processor, 0.38 s for blastp; EGFR 0.82, 1.67 and 0.82 s.
+
+Where the GPU starts to pay, from an earlier separate build of the same kernel: it lost to the processor below about 5
+million letters and won from about 10 million, because opening the GPU takes about 50 ms.
+
+Reading the library was the largest cost for a short query. One thread took 0.28 s for Swiss-Prot. Now each thread
+reads its own 4 MB pieces, cut where a line starts with `>`, and a count replaces the sort by length: 0.12 s.
+
+Not quite equal work between the rivals: ssearch36 also fits its own statistics and aligns the hits it prints. Parasail writes a line
 for every pair (here to /dev/null). blastp skips most of the library and reads a prebuilt index (7 s, 336 MB). ssearch36
 runs vector code written for Intel and translated to ARM when it was compiled (SIMDe). Intel machines were not tested,
 and the comparison may come out differently there.

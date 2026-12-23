@@ -1,5 +1,20 @@
+/// The only native calls are to Metal, for `search --gpu` on a Mac.
 Package {
     name: "gyrase"
     version: "0.2.0"
     entry: "gyrase.main"
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice", "objc_release", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "memcpy",
+            "NSString", "MTLFunctionConstantValues", "alloc", "init", "initWithBytes:length:encoding:",
+            "UTF8String", "localizedDescription", "maxBufferLength",
+            "newCommandQueue", "newLibraryWithSource:options:error:", "setConstantValue:type:atIndex:",
+            "newFunctionWithName:constantValues:error:", "newComputePipelineStateWithFunction:error:",
+            "threadExecutionWidth", "newBufferWithLength:options:", "contents",
+            "commandBuffer", "computeCommandEncoder", "setComputePipelineState:", "setBuffer:offset:atIndex:",
+            "setBytes:length:atIndex:", "dispatchThreadgroups:threadsPerThreadgroup:", "endEncoding",
+            "commit", "waitUntilCompleted", "status", "error",
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal"] }
+    }
 }

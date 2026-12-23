@@ -12,7 +12,12 @@ pub const MAX_LETTERS: u64 = 195225786
 const PAD: u8 = 24
 const FIRST: i8 = 12
 
-pub struct Entry { id: std.bytes.Bytes, letters: u64, priv at: u64 }
+/// Where one sequence lies in `parts[part]`.
+@derive(Copy)
+struct Entry { part: u64, id: u64, id_end: u64, at: u64, letters: u64 }
+
+/// Sequences that were read together. Residues are kept as rows of BLOSUM62.
+struct Part { index: u64, entries: Vec<Entry>, ids: std.bytes.Bytes, codes: Vec<u8> }
 
 /// Sixteen targets of similar length side by side: letter `j` of lane `k` is `packed[16 * j + k]`.
 struct Batch { ids: Vec<u64>, packed: Vec<u8> }
@@ -27,11 +32,12 @@ struct State { h: simd<i8, 16>, gap: simd<i8, 16> }
 struct Wide { h: simd<i16, 8>, gap: simd<i16, 8> }
 
 pub struct Library {
-    entries: Vec<Entry>,
     /// Letters in all entries together.
     letters: u64,
-    priv text: std.bytes.Bytes,
+    priv entries: Vec<Entry>,
+    priv parts: Vec<Part>,
     priv batches: Vec<Batch>,
+    priv classes: [u8; 256],
 }
 
 @derive(Copy)
@@ -41,53 +47,215 @@ pub struct Hit { entry: u64, score: i32 }
 pub struct TooLong { letters: u64 }
 
 pub fn Library.new() -> Library {
-    Library { entries: [], letters: 0, text: std.bytes.Bytes.new(), batches: [] }
+    Library { letters: 0, entries: [], parts: [], batches: [], classes: gyrase.align.class_table() }
 }
 
-pub fn Library.add(mut l: Library, id: [u8], seq: [u8]) fails { TooLong } {
+pub fn Library.len(l: Library) -> u64 { l.entries.len() }
+
+pub fn Library.id(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].ids.view_of()[e.id..e.id_end]
+}
+
+/// The residues of an entry as rows of BLOSUM62.
+pub fn Library.codes(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].codes.view_of()[e.at..e.at + e.letters]
+}
+
+pub fn Library.letters_of(l: Library, entry: u64) -> u64 { l.entries[entry].letters }
+
+fn Part.new(index: u64) -> Part { Part { index, entries: [], ids: std.bytes.Bytes.new(), codes: [] } }
+
+fn Part.add(mut p: Part, id: [u8], seq: [u8], classes: [u8; 256]) fails { TooLong } {
     if seq.len() > MAX_LETTERS { fail TooLong { letters: seq.len() } }
-    let name = std.bytes.Bytes.with_capacity(id.len())
-    name.push_bytes(id)
-    l.entries.push(Entry { id: name, letters: seq.len(), at: l.text.len() })
-    l.text.push_bytes(seq)
+    let at = p.codes.len()
+    p.codes.resize_u8(at + seq.len(), 0)
+    for j in 0..seq.len() { p.codes[at + j] = classes[seq[j].to_u64()] }
+    let from = p.ids.len()
+    p.ids.push_bytes(id)
+    p.entries.push(Entry { part: p.index, id: from, id_end: p.ids.len(), at, letters: seq.len() })
+}
+
+/// Adds one sequence. [[load]] reads a whole file.
+pub fn Library.add(mut l: Library, id: [u8], seq: [u8]) fails { TooLong } {
+    if l.parts.is_empty() { l.parts.push(Part.new(0)) }
+    let last = l.parts.len() - 1
+    l.parts[last].add(id, seq, l.classes)?
+    l.entries.push(l.parts[last].entries[l.parts[last].entries.len() - 1])
     l.letters += seq.len()
 }
 
-/// Lays the entries out for searching. Call it once, after the last `add`.
-pub fn Library.pack(mut l: Library, threads: u64) needs { std.tasks.Tasks } {
-    let order = Vec.with_capacity<u64>(l.entries.len())
-    for i in 0..l.entries.len() { order.push(i) }
-    order.sort_by { a, b => l.entries[b].letters.cmp(l.entries[a].letters) }
+/// How much of a file one thread reads at a time.
+const PIECE: u64 = 4194304
+const BUCKETS: u64 = 65536
+
+/// Reads a library. All threads share a plain FASTA file; one reads anything else (gzip, FASTQ, a pipe).
+pub fn load(path: str, threads: u64) -> Library
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    if load_pieces(path, PIECE, threads)? is .Some(l) { return l }
+    let l = Library.new()
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, path)?
+    let rec = gyrase.fastx.Record.new()
+    while reader.next(input, mut rec)? {
+        try { l.add(rec.id(), rec.seq)? } catch {
+            TooLong { letters } => fail gyrase.stream.Broken { path: path.clone(), why: "a sequence of $letters letters is over the limit of $MAX_LETTERS" },
+        }
+    }
+    l
+}
+
+/// Reads a FASTA file in pieces of `size` bytes, each by whichever thread is free. None for a small file,
+/// for anything that is not plainly FASTA, and for a damaged file: reading that in order names the record.
+pub fn load_pieces(path: str, size: u64, threads: u64) -> Option<Library>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    // Opening a pipe twice would lose data, so look before opening.
+    if path == "-" || path.starts_with("/dev/") { return .None }
+    let about = std.sys.Fs.stat(path)?
+    if about.kind != .File || about.len <= size { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1, mut head)?
+    if head.view_of() != b">" { return .None }
+    let count = (about.len + size - 1) / size
+    let next = std.sync.Atomic.new(0u64)
+    let read = std.tasks.par_map_dynamic(crew(threads, count), 1) { _ =>
+        let mine: Vec<Part> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            let part = Part.new(i)
+            try { read_piece(fd, i * size, size, mut part)? } catch {
+                gyrase.fastx.Bad { .. } => break,
+                TooLong { .. } => break,
+                std.sys.IoError { .. } => break,
+            }
+            mine.push(part)
+        }
+        mine
+    }
+    let parts = Vec.with_capacity<Part>(count)
+    for mine in mut read { parts.append_move(std.mem.replace(mut mine, [])) }
+    if parts.len() != count { return .None }
+    parts.sort_by { a, b => a.index.cmp(b.index) }
+    let l = Library.new()
+    for p in parts { for e in p.entries { l.entries.push(e); l.letters += e.letters } }
+    l.parts = parts
+    .Some(l)
+}
+
+/// One number for each thread that shares `jobs` jobs.
+fn crew(threads: u64, jobs: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(threads, jobs) { out.push(i) }
+    out
+}
+
+/// Reads the records whose `>` lies in the `size` bytes at `from`, however far the last one runs on.
+fn read_piece(fd: std.os.Fd, from: u64, size: u64, mut part: Part)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, gyrase.fastx.Bad, TooLong } {
+    // The byte before the piece tells whether a '>' at its very start begins a line.
+    let before = if from == 0 { 0u64 } else { 1 }
+    let whole = before + size
+    let buf = std.bytes.Bytes.with_capacity(whole + 65536)
+    let _ = fill(fd, from - before, whole, mut buf)?
+    let start = if from == 0 { 0u64 } else { next_record(buf, 0) }
+    if start >= buf.len() { return }
+    let at = whole - 1
+    let more = 65536u64
+    let end = buf.len()
+    loop {
+        end = next_record(buf, std.num.min(at, buf.len()))
+        if end < buf.len() { break }
+        at = std.num.max(at, buf.len() - 1)
+        if fill(fd, from - before + buf.len(), more, mut buf)? == 0 { break }
+        more *= 2
+    }
+    let data = buf.view_of()[start..end]
     let classes = gyrase.align.class_table()
+    let cur = gyrase.fastx.Cursor { at: 0, count: 0, format: .Fasta }
+    let rec = gyrase.fastx.Record.new()
+    while gyrase.fastx.step(data, true, mut cur, mut rec)? == .Got { part.add(rec.id(), rec.seq, classes)? }
+}
+
+/// The first '>' that begins a line after `from`, or the end.
+fn next_record(data: [u8], from: u64) -> u64 {
+    let line = std.bytes.find(data, from, data.len(), b"\n>")
+    if line < data.len() { line + 1 } else { line }
+}
+
+/// Appends `len` bytes from offset `at`, fewer only at the end of the file. Returns how many.
+fn fill(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let got = 0u64
+    while got < len {
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// Lays the entries out for the processor. Call it once, after the last `add`.
+pub fn Library.pack(mut l: Library, threads: u64) needs { std.tasks.Tasks } { l.pack_from(0, threads) }
+
+/// The same for entries of at least `shortest` letters only.
+pub fn Library.pack_from(mut l: Library, shortest: u64, threads: u64) needs { std.tasks.Tasks } {
+    let order = l.longest_first(shortest, MAX_LETTERS)
     let count = (order.len() + 15) / 16
     let next = std.sync.Atomic.new(0u64)
-    let all = std.sync.Mutex.new(Vec.with_capacity<Batch>(count))
-    std.tasks.parallel_for(std.num.min(threads, count)) { _ =>
+    let packed = std.tasks.par_map_dynamic(crew(threads, count), 1) { _ =>
         let mine: Vec<Batch> = []
         loop {
             let i = next.fetch_add(1, .Relaxed)
             if i >= count { break }
-            mine.push(interleave(order.slice(i * 16, std.num.min(i * 16 + 16, order.len())), l.entries, l.text, classes))
+            mine.push(l.interleave(order.slice(i * 16, std.num.min(i * 16 + 16, order.len()))))
         }
-        keep(all, move mine)
+        mine
     }
-    l.batches = std.sync.Mutex.into_inner(move all)
+    l.batches = Vec.with_capacity<Batch>(count)
+    for mine in mut packed { l.batches.append_move(std.mem.replace(mut mine, [])) }
     // Longest first, so that no thread starts a long batch at the very end.
     l.batches.sort_by { a, b => b.packed.len().cmp(a.packed.len()) }
-    l.text = std.bytes.Bytes.new()
 }
 
-fn keep(all: std.sync.Mutex<Vec<Batch>>, move mine: Vec<Batch>) {
-    all.with { mut batches => batches.append_move(move mine) }
+/// Entries of `shortest` to `longest` letters, longest first, equal lengths in file order.
+pub fn Library.longest_first(l: Library, shortest: u64, longest: u64) -> Vec<u64> {
+    // One bucket for each length, and one for the few that are longer than any usual protein.
+    let last = BUCKETS - 1
+    let start: Vec<u64> = Vec.filled(BUCKETS + 1, 0)
+    for e in l.entries {
+        if e.letters >= shortest && e.letters <= longest { start[last - std.num.min(e.letters, last) + 1] += 1 }
+    }
+    let long = start[1]
+    for b in 0..BUCKETS { start[b + 1] = start[b] + start[b + 1] }
+    let order: Vec<u64> = Vec.filled(start[BUCKETS], 0)
+    for i in 0..l.entries.len() {
+        let n = l.entries[i].letters
+        if n < shortest || n > longest { continue }
+        let b = last - std.num.min(n, last)
+        order[start[b]] = i
+        start[b] += 1
+    }
+    let first = order.slice(0, long)
+    first.sort_by { a, b => if l.entries[a].letters == l.entries[b].letters { a.cmp(b) } else { l.entries[b].letters.cmp(l.entries[a].letters) } }
+    for i in 0..long { order[i] = first[i] }
+    order
 }
 
 /// `ids` run from the longest entry to the shortest.
-fn interleave(move ids: Vec<u64>, entries: [Entry], text: [u8], classes: [u8; 256]) -> Batch {
-    let packed = Vec.filled<u8>((entries[ids[0]].letters + 3) / 4 * 64, PAD)
+fn Library.interleave(l: Library, move ids: Vec<u64>) -> Batch {
+    let packed = Vec.filled<u8>((l.entries[ids[0]].letters + 3) / 4 * 64, PAD)
     for lane in 0..ids.len() {
-        let e: view Entry = entries[ids[lane]]
-        let seq = text[e.at..e.at + e.letters]
-        for j in 0..seq.len() { packed[16 * j + lane] = classes[seq[j].to_u64()] }
+        let codes = l.codes(ids[lane])
+        for j in 0..codes.len() { packed[16 * j + lane] = codes[j] }
     }
     Batch { ids, packed }
 }
@@ -245,29 +413,35 @@ fn score(query: [u8], entries: [Entry], b: Batch, table: [Row], mut out: Vec<Hit
     }
 }
 
-fn hand_over(all: std.sync.Mutex<Vec<Hit>>, mine: [Hit]) {
-    all.with { mut hits => for hit in mine { hits.push(hit) } }
-}
-
 /// The `top` best entries for `query` (0 for all of them), best first, equal scores in file order.
 pub fn Library.search(l: Library, query: [u8], top: u64, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
-    let q = gyrase.align.classes(query, gyrase.align.class_table())
+    best_first(l.scores(gyrase.align.classes(query, gyrase.align.class_table()), threads), top)
+}
+
+/// The score of every packed entry, in no particular order. `query` holds rows of BLOSUM62.
+pub fn Library.scores(l: Library, query: [u8], threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let table = rows()
     let next = std.sync.Atomic.new(0u64)
-    let all = std.sync.Mutex.new(Vec.with_capacity<Hit>(l.entries.len()))
-    std.tasks.parallel_for(std.num.min(threads, l.batches.len())) { _ =>
+    let found = std.tasks.par_map_dynamic(crew(threads, l.batches.len()), 1) { _ =>
         let mine: Vec<Hit> = []
         loop {
             let i = next.fetch_add(1, .Relaxed)
             if i >= l.batches.len() { break }
-            score(q, l.entries, l.batches[i], table, mut mine)
+            score(query, l.entries, l.batches[i], table, mut mine)
         }
-        hand_over(all, mine)
+        mine
     }
-    let hits = best_of(std.sync.Mutex.into_inner(move all), top)
-    hits.sort_by { a, b => if a.score == b.score { a.entry.cmp(b.entry) } else { b.score.cmp(a.score) } }
-    if top > 0 && hits.len() > top { hits.truncate(top) }
+    let hits = Vec.with_capacity<Hit>(l.batches.len() * 16)
+    for mine in found { hits.append_copy(mine) }
     hits
+}
+
+/// The `top` best hits (0 for all), best first, equal scores in file order.
+pub fn best_first(move hits: Vec<Hit>, top: u64) -> Vec<Hit> {
+    let best = best_of(hits, top)
+    best.sort_by { a, b => if a.score == b.score { a.entry.cmp(b.entry) } else { b.score.cmp(a.score) } }
+    if top > 0 && best.len() > top { best.truncate(top) }
+    best
 }
 
 /// Drops hits that cannot be among the `top` best, so that only a few need sorting.

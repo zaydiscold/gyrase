@@ -1,0 +1,438 @@
+/// Exact protein search on an Apple graphics processor, with the same scores as [[gyrase.search]].
+/// Blood sends the Objective-C messages itself, so there is no C. The program that runs on the GPU
+/// is in [[gyrase.gpu.KERNEL]].
+namespace gyrase.gpu
+
+/// Blood drops a Mac-only call from a Linux build only where the check for the system is in the same
+/// function, so every function here that calls Metal starts with one.
+const NOT_HERE: str = "searching on the GPU needs a Mac"
+
+/// The GPU could not be used, and why.
+@derive(Eq, Show)
+pub struct Unusable { why: str }
+
+@derive(Copy) @repr(transparent) struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) struct Size3 { x: u64, y: u64, z: u64 }
+
+/// The part of Metal this needs.
+@target(os: "macos")
+pub shareable extern service Metal {
+    priv fn system_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    priv fn release(o: Obj) = "objc_release"
+    priv fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    priv fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    priv fn copy_in_u32(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memcpy"
+    priv fn copy_out_u32(@ptr mut dst: [u32], src: u64, n: u64) -> u64 = "memcpy"
+    @objc_class("NSString") priv fn string_class() -> Obj
+    @objc_class("MTLFunctionConstantValues") priv fn constants_class() -> Obj
+    @objc("alloc") priv fn alloc(cls: Obj) -> Obj
+    @objc("init") priv fn init(o: Obj) -> Obj
+    @objc("initWithBytes:length:encoding:") priv fn string(o: Obj, @ptr bytes: [u8], n: u64, encoding: u64) -> Option<Obj>
+    @objc("UTF8String") priv fn utf8(o: Obj) -> Option<str>
+    @objc("localizedDescription") priv fn describe(o: Obj) -> Option<Obj>
+    @objc("maxBufferLength") priv fn max_buffer(d: Obj) -> u64
+    @objc("newCommandQueue") priv fn queue(d: Obj) -> Option<Obj>
+    @objc("newLibraryWithSource:options:error:") priv fn library(d: Obj, source: Obj, options: u64, mut err: Option<Obj>) -> Option<Obj>
+    @objc("setConstantValue:type:atIndex:") priv fn set_constant(c: Obj, @ptr v: [u32], kind: u64, index: u64)
+    @objc("newFunctionWithName:constantValues:error:") priv fn function(l: Obj, name: Obj, c: Obj, mut err: Option<Obj>) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") priv fn pipeline(d: Obj, f: Obj, mut err: Option<Obj>) -> Option<Obj>
+    @objc("threadExecutionWidth") priv fn simd_width(p: Obj) -> u64
+    @objc("newBufferWithLength:options:") priv fn buffer(d: Obj, n: u64, options: u64) -> Option<Obj>
+    @objc("contents") priv fn contents(b: Obj) -> u64
+    @objc("commandBuffer") priv fn commands(q: Obj) -> Option<Obj>
+    @objc("computeCommandEncoder") priv fn encoder(c: Obj) -> Option<Obj>
+    @objc("setComputePipelineState:") priv fn set_pipeline(e: Obj, p: Obj)
+    @objc("setBuffer:offset:atIndex:") priv fn set_buffer(e: Obj, b: Obj, offset: u64, index: u64)
+    @objc("setBytes:length:atIndex:") priv fn set_bytes(e: Obj, @ptr v: [u32], n: u64, index: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") priv fn dispatch(e: Obj, groups: Size3, group: Size3)
+    @objc("endEncoding") priv fn end(e: Obj)
+    @objc("commit") priv fn commit(c: Obj)
+    @objc("waitUntilCompleted") priv fn wait(c: Obj)
+    @objc("status") priv fn status(c: Obj) -> u64
+    @objc("error") priv fn failure(c: Obj) -> Option<Obj>
+}
+
+/// The lanes of an Apple GPU SIMD group. The kernel depends on it, so it is checked at start-up.
+const LANES: u64 = 32
+
+@derive(Copy)
+struct Pipeline { links: u64, wide: bool, state: Obj }
+/// An open graphics processor. `links` forces one chain length when it is not 0, for tests.
+pub struct Gpu { priv links: u64, priv device: Obj, priv queue: Obj, priv library: Obj, priv pipelines: Vec<Pipeline> }
+
+/// Shared memory the CPU sees at `at`.
+@derive(Copy)
+struct Buffer { obj: Obj, at: u64 }
+
+fn explain(what: str, err: Option<Obj>) -> Unusable needs { Metal } {
+    if !(std.os.target() is .MacOs) { return Unusable { why: NOT_HERE } }
+    let why = match err {
+        .Some(e) => match Metal.describe(e) { .Some(d) => Metal.utf8(d) ?? "", .None => "" }
+        .None => ""
+    }
+    Unusable { why: "Metal: $what $why" }
+}
+
+fn text(s: str) -> Obj needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    match Metal.string(Metal.alloc(Metal.string_class()), s, s.len(), 4) {
+        .Some(o) => o
+        .None => fail Unusable { why: "Metal: cannot make a string" }
+    }
+}
+
+/// Opens the GPU. macOS compiles the kernel the first time (about 0.2 s) and remembers it.
+pub fn open(links: u64 = 0) -> Gpu needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let .Some(device) = Metal.system_device() else { fail Unusable { why: "no Metal GPU on this machine" } }
+    let .Some(queue) = Metal.queue(device) else { fail Unusable { why: "Metal: no command queue" } }
+    let err: Option<Obj> = .None
+    let library = match Metal.library(device, text(KERNEL)?, 0, mut err) {
+        .Some(l) => l
+        .None => fail explain("the kernel does not compile:", err)
+    }
+    let g = Gpu { links, device, queue, library, pipelines: [] }
+    // Nearly every search uses the longest chain, so have it ready while the library is read.
+    let _ = g.pipeline(if links == 0 { 32 } else { links }, false)?
+    g
+}
+
+/// The kernel built for `links` strips per chain, compiled on first use.
+fn Gpu.pipeline(mut g: Gpu, links: u64, wide: bool) -> Obj needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    for p in g.pipelines { if p.links == links && p.wide == wide { return p.state } }
+    let constants = Metal.init(Metal.alloc(Metal.constants_class()))
+    let value: Vec<u32> = [links.to_u32()]
+    Metal.set_constant(constants, value, 33, 0)   // 33 is MTLDataTypeUInt
+    let err: Option<Obj> = .None
+    let name = text(if wide { "search_int" } else { "search_half" })?
+    let f = match Metal.function(g.library, name, constants, mut err) {
+        .Some(f) => f
+        .None => fail explain("no kernel:", err)
+    }
+    let state = match Metal.pipeline(g.device, f, mut err) {
+        .Some(p) => p
+        .None => fail explain("no pipeline:", err)
+    }
+    if Metal.simd_width(state) != LANES { fail Unusable { why: "this GPU does not run 32 lanes per SIMD group" } }
+    g.pipelines.push(Pipeline { links, wide, state })
+    state
+}
+
+fn Gpu.buffer(g: Gpu, size: u64) -> Buffer needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let n = std.num.max(size, 64)
+    if n > Metal.max_buffer(g.device) { fail Unusable { why: "needs a GPU buffer of $n bytes, more than this Mac allows" } }
+    let .Some(obj) = Metal.buffer(g.device, n, 0) else { fail Unusable { why: "no memory for a GPU buffer of $n bytes" } }
+    Buffer { obj, at: Metal.contents(obj) }
+}
+
+fn Gpu.upload(g: Gpu, words: [u32]) -> Buffer needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let b = g.buffer(words.len() * 4)?
+    let _ = Metal.copy_in_u32(b.at, words, words.len() * 4)
+    b
+}
+
+fn Buffer.free(b: Buffer) needs { Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    Metal.release(b.obj)
+}
+
+/// Targets longer than this go to the processor instead, so that no single GPU pass can hold the screen.
+/// The longest protein known has about 45,000 letters.
+const GPU_LONGEST: u64 = 262144
+/// Words of letters searched per dispatch. Keeping it small lets the strip edges stay in cache.
+const TILE_WORDS: u64 = 2097152
+/// Half floats hold whole numbers exactly up to 2048. A score only climbs by 11 a step, so a search that
+/// ever passes 2048 must first show something from here up, and is run again in 32-bit integers.
+const HALF_LIMIT: i32 = 2016
+
+@derive(Copy)
+struct Tile { first: u64, last: u64, word: u64, words: u64, longest: u64 }
+
+/// A library in GPU memory.
+pub struct Loaded {
+    priv order: Vec<u64>,      // entry of each GPU target, longest first
+    priv tiles: Vec<Tile>,
+    priv letters: Buffer,
+    priv places: Vec<u32>,     // (first word, words, first edge slot) of each target
+    priv targets: Buffer,
+    priv best: Buffer,
+    priv edge: Buffer,
+}
+
+/// Lays targets end to end, each rounded up to whole words, and cuts the row into tiles.
+fn place(lengths: [u64], limit: u64, mut places: Vec<u32>) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    let t = Tile { first: 0, last: 0, word: 0, words: 0, longest: 0 }
+    for i in 0..lengths.len() {
+        let w = (lengths[i] + 3) / 4
+        if t.words > 0 && t.words + w > limit {
+            tiles.push(t)
+            t = Tile { first: i, last: i, word: t.word + t.words, words: 0, longest: 0 }
+        }
+        places.push((t.word + t.words).to_u32())
+        places.push(w.to_u32())
+        places.push(t.words.to_u32())
+        t = Tile { first: t.first, last: i + 1, word: t.word, words: t.words + w, longest: std.num.max(t.longest, w) }
+    }
+    if t.words > 0 { tiles.push(t) }
+    tiles
+}
+
+fn pack_tile(l: gyrase.search.Library, order: [u64], places: [u32], t: Tile, base: u64) needs { Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    let bytes = Vec.filled(t.words * 4, 24u8)
+    for i in t.first..t.last {
+        let codes = l.codes(order[i])
+        let at = places[3 * i + 2].to_u64() * 4
+        let _ = std.slice.copy_bytes(mut bytes[at..at + codes.len()], codes)
+    }
+    let _ = Metal.copy_in(base + t.word * 4, bytes, bytes.len())
+}
+
+/// Copies a library to the GPU. Entries too long for it are packed for the processor.
+pub fn Gpu.load(g: Gpu, mut l: gyrase.search.Library, threads: u64) -> Loaded
+    needs { Metal, std.tasks.Tasks }
+    fails { Unusable } {
+    l.pack_from(GPU_LONGEST + 1, threads)
+    let order = l.longest_first(1, GPU_LONGEST)
+    let lengths = Vec.with_capacity<u64>(order.len())
+    for i in order { lengths.push(l.letters_of(i)) }
+    let places = Vec.with_capacity<u32>(order.len() * 3)
+    let tiles = place(lengths, TILE_WORDS, mut places)
+    let words = 0u64
+    for t in tiles { words += t.words }
+    if words >= 4294967296 { fail Unusable { why: "the library has more than 17 billion letters" } }
+    let letters = g.buffer(words * 4)?
+    std.tasks.par_for(tiles) { t => pack_tile(l, order, places, t, letters.at) }
+    let targets = g.upload(places)?
+    let best = g.buffer(order.len() * 2)?
+    let edge = g.buffer(TILE_WORDS * 16)?
+    Loaded { order, tiles, letters, places, targets, best, edge }
+}
+
+/// Strips in the score table: enough that a chain of 32 can start anywhere. Rows past the query score far
+/// below zero.
+fn strips(m: u64) -> u64 { (m + 15) / 16 + 31 }
+
+/// A whole number from -2048 to 2048 as the bits of a half float.
+fn half_bits(v: i32) -> u32 {
+    if v == 0 { return 0 }
+    let a = if v < 0 { 0 - v } else { v }.to_u32()
+    let e = 31 - std.u32.leading_zeros(a)
+    let sign = if v < 0 { 32768u32 } else { 0 }
+    let digits = if e > 10 { a >> (e - 10) } else { a << (10 - e) }
+    sign | ((e + 15) << 10) | (digits & 1023)
+}
+
+fn half_value(bits: u32) -> i32 {
+    if bits == 0 { return 0 }
+    let e = bits >> 10
+    let m = (bits & 1023) | 1024
+    if e >= 25 { (m << (e - 25)).to_i32() } else { (m >> (25 - e)).to_i32() }
+}
+
+/// table[strip][later column or first][letter][row]: BLOSUM62 raised by the 2 each diagonal step earns,
+/// less 4 in a block's first column, where the diagonal comes from the block before.
+fn score_table(q: [u8], wide: bool) -> Vec<u32> {
+    let rows = strips(q.len()) * 16
+    let half: [u32; 64] = [0; 64]
+    for i in 0..64u64 { half[i] = half_bits(i.to_i32() - 32) }
+    let out = Vec.with_capacity<u32>(rows * 52)
+    for s in 0..rows / 16 {
+        for raise in [2i32, -2] {
+            for letter in 0..26u64 {
+                let low = 0u32
+                for r in 0..16u64 {
+                    let i = s * 16 + r
+                    let v = raise + if i < q.len() && letter < 24 { gyrase.align.BLOSUM62[letter * 24 + q[i].to_u64()] } else { -20 }
+                    if wide { out.push(if v < 0 { 4294967295u32 - (0 - v - 1).to_u32() } else { v.to_u32() }) }
+                    else if r % 2 == 0 { low = half[(v + 32).to_u64()] }
+                    else { out.push(low | (half[(v + 32).to_u64()] << 16)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Consecutive passes with one chain length.
+@derive(Copy)
+struct Leg { links: u64, passes: u64, seconds: f64 }
+
+/// Extra time a pass spends moving strip edges through memory, by chain length 1, 2, 4 ... 32. Measured.
+const EDGE_COST: [f64; 6] = [1.3, 0.5, 0.45, 0.15, 0.08, 0.0]
+/// Cells a second with every lane busy, and the pause between dispatches.
+const RATE_HALF: f64 = 4.2e11
+const RATE_INT: f64 = 1.9e11
+const GAP: f64 = 0.0001
+
+/// One pass over a tile. A lane alone is slower than its share of a full GPU, hence the second bound.
+fn pass_seconds(t: Tile, links: u64, wide: bool, edges: f64, extra: f64) -> f64 {
+    let rate = if wide { RATE_INT } else { RATE_HALF }
+    let shared = 64.0 * links.to_f64() * (t.words + (t.last - t.first) * (links - 1)).to_f64() * (1.0 + extra * edges / 2.0) / rate
+    let alone = 64.0 * (t.longest + links - 1).to_f64() * 2560.0 * 1.5 / rate
+    std.num.max(shared, alone)
+}
+
+/// The cheapest sequence of chain lengths that covers a query of `m` rows. Longer chains touch memory less
+/// and spread a long target over more lanes; shorter ones waste fewer rows at the end of the query.
+/// `only` forces one length when it is not 0.
+fn plan(m: u64, t: Tile, wide: bool, only: u64) -> Vec<Leg> {
+    let n = (m + 15) / 16
+    // cost[left] covers the last `left` strips; the search below walks `left` down from n.
+    let cost: Vec<f64> = [0.0]
+    let pick: Vec<u64> = [0]
+    for left in 1..=n {
+        let best = 1.0e300
+        let choice = 0u64
+        for k in 0..6u64 {
+            let links = 1u64 << k.to_u32()
+            if only != 0 && links != only { continue }
+            let rest = if left > links { left - links } else { 0 }
+            let edges = if left < n { 1.0 } else { 0.0 } + if rest > 0 { 1.0 } else { 0.0 }
+            let gap = if rest > 0 && pick[rest] == links { 0.0 } else { GAP }
+            let c = cost[rest] + gap + pass_seconds(t, links, wide, edges, EDGE_COST[k])
+            if c < best { best = c; choice = links }
+        }
+        cost.push(best)
+        pick.push(choice)
+    }
+    let legs: Vec<Leg> = []
+    let left = n
+    while left > 0 {
+        let links = pick[left]
+        let rest = if left > links { left - links } else { 0 }
+        let seconds = cost[left] - cost[rest]
+        let last = legs.len()
+        if last > 0 && legs[last - 1].links == links {
+            let l = legs[last - 1]
+            legs[last - 1] = Leg { links, passes: l.passes + 1, seconds: l.seconds + seconds }
+        } else { legs.push(Leg { links, passes: 1, seconds }) }
+        left = rest
+    }
+    legs
+}
+
+struct Bound { letters: Buffer, targets: Buffer, table: Buffer, edge: Buffer, best: Buffer }
+
+/// Seconds of GPU work aimed at per dispatch and per command buffer.
+const DISPATCH: f64 = 0.02
+const COMMAND: f64 = 0.03
+
+struct Work { done: Vec<Obj>, open: Option<Obj>, encoder: Option<Obj>, load: f64, waited: u64 }
+
+fn Work.start(mut w: Work, g: Gpu, b: Bound) needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let .Some(c) = Metal.commands(g.queue) else { fail Unusable { why: "Metal: no command buffer" } }
+    let .Some(e) = Metal.encoder(c) else { fail Unusable { why: "Metal: no encoder" } }
+    Metal.set_buffer(e, b.letters.obj, 0, 0)
+    Metal.set_buffer(e, b.targets.obj, 0, 1)
+    Metal.set_buffer(e, b.table.obj, 0, 2)
+    Metal.set_buffer(e, b.edge.obj, 0, 3)
+    Metal.set_buffer(e, b.best.obj, 0, 4)
+    w.open = .Some(c)
+    w.encoder = .Some(e)
+}
+
+fn Work.close(mut w: Work) needs { Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    if w.encoder is .Some(e) { Metal.end(e) }
+    if w.open is .Some(c) { Metal.commit(c); w.done.push(c) }
+    w.open = .None
+    w.encoder = .None
+    w.load = 0.0
+}
+
+fn sweep(mut g: Gpu, m: u64, tiles: [Tile], b: Bound, wide: bool) needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let w = Work { done: [], open: .None, encoder: .None, load: 0.0, waited: 0 }
+    let needed = ((m + 15) / 16).to_u32()
+    for t in tiles {
+        let from = 0u64
+        for leg in plan(m, t, wide, g.links) {
+            let state = g.pipeline(leg.links, wide)?
+            let step = std.num.max(1, (leg.passes.to_f64() * DISPATCH / leg.seconds).to_u64())
+            let done = 0u64
+            while done < leg.passes {
+                let count = std.num.min(leg.passes - done, step)
+                let to = from + count * leg.links
+                if w.encoder is .None { w.start(g, b)? }
+                if w.encoder is .Some(e) {
+                    let job: Vec<u32> = [t.first.to_u32(), t.last.to_u32(), from.to_u32(), to.to_u32(), needed]
+                    Metal.set_pipeline(e, state)
+                    Metal.set_bytes(e, job, 20, 5)
+                    let groups = ((t.last - t.first) * leg.links + LANES - 1) / LANES
+                    Metal.dispatch(e, Size3 { x: groups, y: 1, z: 1 }, Size3 { x: LANES, y: 1, z: 1 })
+                }
+                w.load += leg.seconds * count.to_f64() / leg.passes.to_f64()
+                if w.load >= COMMAND {
+                    w.close()
+                    // Three in flight keeps the GPU busy without queueing far ahead of the screen.
+                    if w.done.len() - w.waited >= 3 { Metal.wait(w.done[w.waited]); w.waited += 1 }
+                }
+                from = to
+                done += count
+            }
+        }
+    }
+    w.close()
+    for c in w.done {
+        Metal.wait(c)
+        if Metal.status(c) != 4 { fail explain("the GPU stopped the search:", Metal.failure(c)) }
+    }
+}
+
+/// The `top` best entries for `query` (0 for all of them), best first, equal scores in file order.
+pub fn Gpu.search(mut g: Gpu, d: Loaded, l: gyrase.search.Library, query: [u8], top: u64, threads: u64) -> Vec<gyrase.search.Hit>
+    needs { Metal, std.tasks.Tasks }
+    fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let q = gyrase.align.classes(query, gyrase.align.class_table())
+    let score: Vec<i32> = Vec.filled(l.len(), 0)
+    for hit in l.scores(q, threads) { score[hit.entry] = hit.score }
+    if q.len() > 0 && d.order.len() > 0 {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        g.fill(d, q, l, mut score)?
+    }
+    let hits = Vec.with_capacity<gyrase.search.Hit>(score.len())
+    for i in 0..score.len() { hits.push(gyrase.search.Hit { entry: i, score: score[i] }) }
+    gyrase.search.best_first(hits, top)
+}
+
+/// Scores every GPU target, then the few that half floats cannot hold once more in 32-bit integers.
+fn Gpu.fill(mut g: Gpu, d: Loaded, q: [u8], l: gyrase.search.Library, mut score: [i32]) needs { Metal } fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let table = g.upload(score_table(q, false))?
+    sweep(mut g, q.len(), d.tiles, Bound { letters: d.letters, targets: d.targets, table, edge: d.edge, best: d.best }, false)?
+    table.free()
+    let n = d.order.len()
+    let raw = Vec.filled((n + 1) / 2, 0u32)
+    let _ = Metal.copy_out_u32(mut raw, d.best.at, n * 2)
+    let again: Vec<u64> = []
+    for i in 0..n {
+        let v = half_value((raw[i / 2] >> (16 * (i % 2)).to_u32()) & 65535)
+        if v >= HALF_LIMIT { again.push(i) }
+        score[d.order[i]] = v
+    }
+    if again.is_empty() { return }
+    let lengths: Vec<u64> = []
+    for i in again { lengths.push(l.letters_of(d.order[i])) }
+    let places: Vec<u32> = []
+    let tiles = place(lengths, TILE_WORDS / 2, mut places)
+    for i in 0..again.len() { places[3 * i] = d.places[3 * again[i]] }   // the letters are already loaded
+    let wide_table = g.upload(score_table(q, true))?
+    let targets = g.upload(places)?
+    let best = g.buffer(again.len() * 4)?
+    sweep(mut g, q.len(), tiles, Bound { letters: d.letters, targets, table: wide_table, edge: d.edge, best }, true)?
+    let exact = Vec.filled(again.len(), 0u32)
+    let _ = Metal.copy_out_u32(mut exact, best.at, again.len() * 4)
+    for i in 0..again.len() { score[d.order[again[i]]] = exact[i].to_i32() }
+    wide_table.free()
+    targets.free()
+    best.free()
+}

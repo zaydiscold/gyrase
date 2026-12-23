@@ -1,0 +1,142 @@
+/// The program that [[gyrase.gpu]] runs on the graphics processor, in the Metal language.
+namespace gyrase.gpu
+
+pub const KERNEL: str = """
+// Exact Smith-Waterman, affine gaps: a gap of length n costs 11 + n.
+//
+// The query is cut into strips of ROWS rows. A thread walks a target COLS letters at a time and keeps
+// the strip's state in registers; only the strip's bottom edge goes to memory.
+//
+// Cell (row r, column c) of a block is stored raised by r + c. Gap extension then costs nothing,
+// except once per block for the horizontal gap, and the zero floor becomes the constant r + c.
+// Opening a gap costs 12, less 1 for the step the raise already paid: OPEN = 11.
+#include <metal_stdlib>
+using namespace metal;
+
+constant int ROWS = 16;
+constant int COLS = 4;
+constant int DIAGS = ROWS + COLS - 1;
+constant int LANES = 32;
+constant int LETTERS = 26;
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+struct Target { uint word, blocks, edge; };   // first word of letters, words of letters, first edge slot
+struct Job { uint first_target, last_target, first_strip, last_strip, strips; };
+
+// One strip's registers.
+template <typename N> struct Strip {
+    N h[ROWS];      // last column of the previous block
+    N gap[ROWS];    // best gap along the target, for the next column
+    N top[DIAGS];   // best cell on each antidiagonal of the block, raise still included
+    N corner;       // cell above and left of the block
+
+    void start() {
+        UNROLL for (int r = 0; r < ROWS; r++) { h[r] = N(r + COLS - 1); gap[r] = N(r + COLS); }
+        UNROLL for (int d = 0; d < DIAGS; d++) top[d] = 0;
+        corner = N(COLS - 2);
+    }
+
+    // `rows` is this strip's score table: [first column or not][letter][row].
+    void block(uint letters, device const vec<N, 4> *rows, vec<N, 4> above, vec<N, 4> down,
+               thread vec<N, 4> &out, thread vec<N, 4> &out_down) {
+        UNROLL for (int c = 0; c < COLS; c++) {
+            uint at = extract_bits(letters, 8 * c, 8) * (ROWS / 4) + (c == 0 ? LETTERS * ROWS / 4 : 0);
+            vec<N, 4> s[ROWS / 4];
+            UNROLL for (int q = 0; q < ROWS / 4; q++) s[q] = rows[at + q];
+            N f = down[c];
+            N diagonal = c == 0 ? corner : above[c - 1];
+            UNROLL for (int r = 0; r < ROWS; r++) {
+                N e = c == 0 ? N(gap[r] - N(COLS)) : gap[r];
+                N x = diagonal + s[r / 4][r % 4];
+                diagonal = h[r];
+                x = max(max(x, e), max(f, N(r + c)));
+                h[r] = x;
+                top[r + c] = max(top[r + c], x);
+                N opened = x - N(11);
+                gap[r] = max(e, opened);
+                f = max(f, opened);
+            }
+            out[c] = h[ROWS - 1];
+            out_down[c] = f;
+        }
+        corner = above[COLS - 1];
+    }
+
+    N best(N so_far) {
+        UNROLL for (int d = 0; d < DIAGS; d++) so_far = max(so_far, N(top[d] - N(d)));
+        return so_far;
+    }
+};
+
+// The edge of an empty matrix, raised like row -1 of a block.
+template <typename N> vec<N, 4> no_cells() { return vec<N, 4>(-1, 0, 1, 2); }
+template <typename N> vec<N, 4> no_gaps() { return vec<N, 4>(0, 1, 2, 3); }
+
+// A chain is LINKS neighbouring threads of one SIMD group, all on one target. Link i works on strip i of
+// the pass, one block behind link i - 1, and takes that link's bottom edge sideways. Only the edge
+// between passes goes to memory. With LINKS = 1 this is one target per thread; with 32 it is one target
+// per SIMD group.
+//
+// best[] and edge[] carry over between dispatches, so a search can be cut after any pass, and the next
+// pass may use another chain length.
+constant uint LINKS [[function_constant(0)]];
+constant uint BLANK = 0x18181818;   // four padding letters, which score too low to join any alignment
+
+template <typename N>
+void search(device const uint *letters, device const Target *targets, device const vec<N, 4> *table,
+            device vec<N, 4> *edge, device N *best, constant Job &job, uint group, uint lane) {
+    uint link = lane % LINKS;
+    uint t = job.first_target + group * (LANES / LINKS) + lane / LINKS;
+    Target target = {0, 0, 0};
+    if (t < job.last_target) target = targets[t];
+    uint steps = simd_max(target.blocks) + LINKS - 1;
+    device vec<N, 4> *line = edge + 2 * target.edge;
+    N so_far = 0;
+    for (uint s = job.first_strip; s < job.last_strip; s += LINKS) {
+        Strip<N> strip;
+        strip.start();
+        device const vec<N, 4> *rows = table + (s + link) * (2 * LETTERS * ROWS / 4);
+        vec<N, 4> out = no_cells<N>(), out_down = no_gaps<N>();
+        for (uint step = 0; step < steps; step++) {
+            vec<N, 4> above = no_cells<N>(), down = no_gaps<N>();
+            if (link == 0 && s != 0 && step < target.blocks) {
+                above = line[2 * step];
+                down = line[2 * step + 1];
+            }
+            if (LINKS > 1) {
+                vec<N, 4> a = simd_shuffle_up(out, 1), d = simd_shuffle_up(out_down, 1);
+                if (link != 0) { above = a; down = d; }
+            }
+            uint b = step - link;   // wraps to a huge number before the link's first block
+            uint word = b < target.blocks ? letters[target.word + b] : BLANK;
+            strip.block(word, rows, above, down, out, out_down);
+            out -= N(ROWS);
+            out_down -= N(ROWS);
+            if (link == LINKS - 1 && b < target.blocks && s + LINKS < job.strips) {
+                line[2 * b] = out;
+                line[2 * b + 1] = out_down;
+            }
+        }
+        so_far = strip.best(so_far);
+    }
+    if (LINKS > 1) {
+        UNROLL for (uint k = 1; k < uint(LANES); k *= 2)
+            if (k < LINKS) { N other = simd_shuffle_xor(so_far, ushort(k)); so_far = max(so_far, other); }
+    }
+    if (link == 0 && t < job.last_target) best[t] = job.first_strip == 0 ? so_far : max(so_far, best[t]);
+}
+
+kernel void search_half(device const uint *letters [[buffer(0)]], device const Target *targets [[buffer(1)]],
+                        device const half4 *table [[buffer(2)]], device half4 *edge [[buffer(3)]],
+                        device half *best [[buffer(4)]], constant Job &job [[buffer(5)]],
+                        uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    search<half>(letters, targets, table, edge, best, job, group, lane);
+}
+
+kernel void search_int(device const uint *letters [[buffer(0)]], device const Target *targets [[buffer(1)]],
+                       device const int4 *table [[buffer(2)]], device int4 *edge [[buffer(3)]],
+                       device int *best [[buffer(4)]], constant Job &job [[buffer(5)]],
+                       uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    search<int>(letters, targets, table, edge, best, job, group, lane);
+}
+"""
