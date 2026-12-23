@@ -1,0 +1,354 @@
+/// Alignment files: FASTA, PHYLIP, Clustal, NEXUS and Stockholm. The input says itself which one it is.
+namespace gyrase.formats
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Format { Fasta, Phylip, Clustal, Nexus, Stockholm }
+
+/// Reads an alignment of any format, plain or gzipped, from a file or standard input.
+pub fn read(path: str) -> gyrase.prune.Alignment
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.start(input, path)?
+    let .Some(format) = kind(reader.ahead()) else {
+        reader.begin()?
+        return gyrase.prune.gather(mut reader, input, path)?
+    }
+    let bytes = reader.rest(input)?
+    try {
+        let text = bytes.into_str()?
+        if text.contains("\r") { text = text.replace("\r\n", "\n").replace("\r", "\n") }
+        parse(text, format)?
+    } catch {
+        std.Malformed { .. } => fail gyrase.stream.Broken { path: path.clone(), why: "the file holds bytes that are not text" },
+        Bad { why } => fail gyrase.stream.Broken { path: path.clone(), why },
+    }
+}
+
+struct Bad { why: str }
+
+/// The format of a file that is not FASTA, from how it starts.
+fn kind(start: [u8]) -> Option<Format> {
+    let line = std.bytes.trim_ascii(start)
+    if line.is_empty() || line[0] == '>' || line[0] == '@' { return .None }
+    if line[0] >= '0' && line[0] <= '9' { return .Some(.Phylip) }
+    let head = (std.bytes.to_str(line[0..std.num.min(line.len(), 12)]) ?? "").lower()
+    if head.starts_with("#nexus") { return .Some(.Nexus) }
+    if head.starts_with("# stockholm") { return .Some(.Stockholm) }
+    for maker in ["clustal", "muscle", "probcons", "kalign"] { if head.starts_with(maker) { return .Some(.Clustal) } }
+    .None
+}
+
+/// Names and letters as they come in, a block at a time.
+struct Rows { names: Vec<str>, letters: Vec<std.bytes.Bytes>, places: Map<str, u64> }
+
+fn Rows.new() -> Rows { Rows { names: [], letters: [], places: Map.new() } }
+
+fn Rows.find(mut r: Rows, name: str) -> u64 {
+    if r.places.get_cloned(name) is .Some(at) { return at }
+    r.places.insert(name.clone(), r.names.len())
+    r.names.push(name.clone())
+    r.letters.push(std.bytes.Bytes.new())
+    r.names.len() - 1
+}
+
+fn Rows.append(mut r: Rows, row: u64, words: [str]) fails { Bad } {
+    for word in words {
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            let letter = b | 0x20
+            if !(letter >= 'a' && letter <= 'z') && b != '-' && b != '.' && b != '*' && b != '?' {
+                fail Bad { why: "${r.names[row]} holds a character that is not a letter or a gap" }
+            }
+        }
+        r.letters[row].push_str(word)
+    }
+}
+
+fn Rows.finish(r: Rows) -> gyrase.prune.Alignment fails { Bad } {
+    let a = gyrase.prune.Alignment.new()
+    for i in 0..r.names.len() {
+        try { a.add(r.names[i], r.letters[i])? } catch {
+            gyrase.prune.Uneven { letters, columns, .. } => fail Bad {
+                why: "${r.names[i]} has $letters letters and the first has $columns, so this is not an alignment",
+            },
+        }
+    }
+    a
+}
+
+fn parse(text: str, format: Format) -> gyrase.prune.Alignment fails { Bad } {
+    match format {
+        .Phylip => phylip(text)?,
+        .Nexus => nexus(text)?,
+        .Stockholm => stockholm(text)?,
+        _ => clustal(text)?,
+    }
+}
+
+/// Lines of a name and letters, sometimes with a count behind them. Lines that start with a space hold the
+/// marks for how alike a column is.
+fn clustal(text: str) -> gyrase.prune.Alignment fails { Bad } {
+    let rows = Rows.new()
+    let first = true
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        if first { first = false; continue }
+        if line.byte(0) <= ' ' { continue }
+        let words = line.split_whitespace()
+        let last = words.len()
+        if last == 3 && digits(words[2]) { last = 2 }
+        if last != 2 { fail Bad { why: "expected a name and letters: $line" } }
+        let at = rows.find(words[0])
+        rows.append(at, words[1..last])?
+    }
+    rows.finish()?
+}
+
+fn stockholm(text: str) -> gyrase.prune.Alignment fails { Bad } {
+    let rows = Rows.new()
+    let ended = for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "//" { break true }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words = line.split_whitespace()
+        if words.len() != 2 { fail Bad { why: "expected a name and letters: $line" } }
+        let at = rows.find(words[0])
+        rows.append(at, words[1..])?
+    } else { false }
+    if !ended { fail Bad { why: "there is no // at the end, so part of the file may be missing" } }
+    rows.finish()?
+}
+
+/// The two numbers at the top, then names and letters. The letters of a sequence either follow each other or
+/// come in blocks of all sequences, and nothing says which, so whatever fits the numbers is right.
+fn phylip(text: str) -> gyrase.prune.Alignment fails { Bad } {
+    let lines: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !line.is_empty() { lines.push(line) }
+    }
+    let size = lines[0].split_whitespace()
+    let count = whole(if size.len() == 2 { size[0] } else { "" })?
+    let columns = whole(if size.len() == 2 { size[1] } else { "" })?
+    if sequential(lines[1..], count, columns) is .Some(rows) { return rows.finish()? }
+    if interleaved(lines[1..], count, columns) is .Some(rows) { return rows.finish()? }
+    fail Bad { why: "the lines do not add up to $count sequences of $columns letters" }
+}
+
+fn whole(word: str) -> u64 fails { Bad } {
+    if !digits(word) || word.len() > 18 { fail Bad { why: "expected the number of sequences and of columns at the top" } }
+    std.num.parse_u64(word) ?? 0
+}
+
+fn digits(word: str) -> bool {
+    for i in 0..word.len() { if word.byte(i) < '0' || word.byte(i) > '9' { return false } }
+    !word.is_empty()
+}
+
+/// A name and the letters after it. Names of exactly ten characters may touch the letters.
+fn split_name(line: str) -> Option<(str, Vec<str>)> {
+    let words = line.split_whitespace()
+    if words.len() > 1 { return .Some((words[0].clone(), words[1..].to_vec())) }
+    let bytes: [u8] = line
+    if bytes.len() <= 10 { return .None }
+    let name = std.bytes.to_str(bytes[0..10]) ?? ""
+    let rest = std.bytes.to_str(bytes[10..]) ?? ""
+    if name.is_empty() || rest.is_empty() { .None } else { .Some((name, [rest])) }
+}
+
+fn sequential(lines: [str], count: u64, columns: u64) -> Option<Rows> {
+    let rows = Rows.new()
+    for line in lines {
+        let n = rows.names.len()
+        if n > 0 && rows.letters[n - 1].len() < columns {
+            try { rows.append(n - 1, line.split_whitespace())? } catch { Bad { .. } => return .None }
+        } else {
+            let .Some((name, words)) = split_name(line) else { return .None }
+            if rows.find(name) != n { return .None }
+            try { rows.append(n, words)? } catch { Bad { .. } => return .None }
+        }
+    }
+    rows.fits(count, columns)
+}
+
+fn interleaved(lines: [str], count: u64, columns: u64) -> Option<Rows> {
+    if count == 0 { return .None }
+    let rows = Rows.new()
+    for i in 0..lines.len() {
+        let row = i % count
+        if i < count {
+            let .Some((name, words)) = split_name(lines[i]) else { return .None }
+            if rows.find(name) != row { return .None }
+            try { rows.append(row, words)? } catch { Bad { .. } => return .None }
+        } else {
+            let words = lines[i].split_whitespace()
+            // Some programs write the name in every block.
+            let from = if words.len() > 1 && words[0] == rows.names[row] { 1u64 } else { 0 }
+            try { rows.append(row, words[from..])? } catch { Bad { .. } => return .None }
+        }
+    }
+    rows.fits(count, columns)
+}
+
+fn Rows.fits(move r: Rows, count: u64, columns: u64) -> Option<Rows> {
+    if r.names.len() != count { return .None }
+    for letters in r.letters { if letters.len() != columns { return .None } }
+    .Some(r)
+}
+
+/// The matrix of a DATA or CHARACTERS block. Comments stand in brackets, and names may stand in quotes.
+fn nexus(text: str) -> gyrase.prune.Alignment fails { Bad } {
+    let rows = Rows.new()
+    let inside = false
+    let ended = for raw in uncommented(text)?.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let low = line.lower()
+        if !inside {
+            if low.starts_with("format") && (low.contains("matchchar") || (low.contains("gap=") && !low.contains("gap=-"))) {
+                fail Bad { why: "only - is read as a gap, and no other letter may stand for the one above" }
+            }
+            inside = low == "matrix"
+            continue
+        }
+        if line == ";" { break true }
+        let done = line.ends_with(";")
+        if done { line = line.trim_matches(";").trim() }
+        let name = ""
+        let rest = ""
+        if line.starts_with("'") {
+            let .Some(end) = closing(line) else { fail Bad { why: "a quoted name has no end: $line" } }
+            let quoted = line[1..end].clone()
+            name = quoted.replace("''", "'")
+            rest = line[end + 1..].clone()
+        } else {
+            let words = line.split_whitespace()
+            name = words[0].clone()
+            rest = line[name.len()..].clone()
+        }
+        let words = rest.split_whitespace()
+        if words.is_empty() { fail Bad { why: "expected a name and letters: $line" } }
+        let at = rows.find(name)
+        rows.append(at, words)?
+        if done { break true }
+    } else { false }
+    if !ended { fail Bad { why: "the matrix has no end, so part of the file may be missing" } }
+    rows.finish()?
+}
+
+/// Where the quote that starts a line ends. Two quotes in a row are one quote of the name.
+fn closing(line: str) -> Option<u64> {
+    let at = 1u64
+    while at < line.len() {
+        if line.byte(at) == '\'' {
+            if at + 1 < line.len() && line.byte(at + 1) == '\'' { at += 2; continue }
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+fn uncommented(text: str) -> str fails { Bad } {
+    if !text.contains("[") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let depth = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '[' { depth += 1 } else if b == ']' && depth > 0 { depth -= 1 } else if depth == 0 || b == '\n' { out.push_byte(b) }
+    }
+    if depth > 0 { fail Bad { why: "a comment has no end" } }
+    out.into_str() ?? ""
+}
+
+/// An alignment on its way out, row by row.
+pub struct Sheet {
+    priv format: Format,
+    priv width: u64,
+    priv names: Vec<std.bytes.Bytes>,
+    priv longest: u64,
+    priv held: Vec<std.bytes.Bytes>,
+    priv wrap: u64,
+}
+
+/// All but FASTA name a sequence by one word, which must be there and be its own.
+pub fn Sheet.new(format: Format, names: [[u8]], wrap: u64) -> Sheet fails { gyrase.command.Refused } {
+    let s = Sheet { format, width: 0, names: [], longest: 0, held: [], wrap }
+    let seen: Map<str, bool> = Map.new()
+    for name in names {
+        let word = std.bytes.Bytes.new()
+        if format == .Fasta { word.push_bytes(name) } else {
+            let end = 0u64
+            while end < name.len() && name[end] != ' ' && name[end] != '\t' { end += 1 }
+            quote(name[0..end], format == .Nexus, mut word)
+            if word.is_empty() { fail gyrase.command.Refused { why: "a sequence without a name can only be written as FASTA" } }
+            let id = word.clone().into_str_lossy()
+            if seen.contains(id) { fail gyrase.command.Refused { why: "two sequences are called $id, which only FASTA allows" } }
+            seen.insert(move id, true)
+        }
+        s.longest = std.num.max(s.longest, word.len())
+        s.names.push(word)
+    }
+    s
+}
+
+/// NEXUS puts names with punctuation in quotes.
+fn quote(name: [u8], nexus: bool, mut out: std.bytes.Bytes) {
+    let plain = true
+    for b in name { for p in b"()[]{}/\\,;:=*'\"`+-<>" { if b == p { plain = false } } }
+    if plain || !nexus { out.push_bytes(name); return }
+    out.push_byte('\'')
+    for b in name { if b == '\'' { out.push_byte(b) }; out.push_byte(b) }
+    out.push_byte('\'')
+}
+
+/// What comes before the rows, which will have `width` letters.
+pub fn Sheet.head(mut s: Sheet, width: u64, dna: bool, mut out: std.bytes.Bytes) {
+    s.width = width
+    match s.format {
+        .Fasta => (),
+        .Phylip => out.push_str("${s.names.len()} $width\n"),
+        .Clustal => out.push_str("CLUSTAL W multiple sequence alignment\n\n"),
+        .Stockholm => out.push_str("# STOCKHOLM 1.0\n"),
+        .Nexus => out.push_str("#NEXUS\nbegin data;\n  dimensions ntax=${s.names.len()} nchar=$width;\n  format datatype=${if dna { "dna" } else { "protein" }} gap=- missing=?;\n  matrix\n"),
+    }
+}
+
+/// The letters of row `at`. Rows come in order.
+pub fn Sheet.row(mut s: Sheet, at: u64, letters: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    match s.format {
+        .Fasta => gyrase.fastx.write_fasta(s.names[at], letters, s.wrap, mut out),
+        .Clustal => s.held.push(letters.clone()),
+        _ => {
+            s.label(at, mut out)
+            out.push_bytes(letters)
+            out.push_byte('\n')
+        },
+    }
+}
+
+fn Sheet.label(s: Sheet, at: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(s.names[at])
+    for _ in s.names[at].len()..s.longest + 2 { out.push_byte(' ') }
+}
+
+const BLOCK: u64 = 60
+
+/// What comes after the rows.
+pub fn Sheet.foot(s: Sheet, mut out: std.bytes.Bytes) {
+    if s.format == .Stockholm { out.push_str("//\n") }
+    if s.format == .Nexus { out.push_str("  ;\nend;\n") }
+    if s.format != .Clustal { return }
+    let from = 0u64
+    while from < s.width {
+        if from > 0 { out.push_byte('\n') }
+        for at in 0..s.held.len() {
+            s.label(at, mut out)
+            out.push_bytes(s.held[at].view_of()[from..std.num.min(from + BLOCK, s.width)])
+            out.push_byte('\n')
+        }
+        from += BLOCK
+    }
+}

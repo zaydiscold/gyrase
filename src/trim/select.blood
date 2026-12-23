@@ -1,0 +1,282 @@
+/// Drops the columns of an alignment that say little, by the rules of trimAl (Capella-Gutierrez 2009) and
+/// ClipKIT (Steenwyk 2020), or by plain limits.
+namespace gyrase.trim
+
+/// The first eight look at gaps and likeness, as trimAl does (the first two as ClipKIT does). `kpi` keeps the
+/// columns that can tell trees apart: at least two letters that occur at least twice. `kpic` keeps those and
+/// the ones where all letters are the same.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Method {
+    SmartGap, Gappy, Gappyout, Strict, Strictplus, Automated1, Nogaps, None,
+    Kpi, KpiGappy, KpiSmartGap, Kpic, KpicGappy, KpicSmartGap,
+}
+
+/// Which columns count for `kpi` and `kpic`.
+fn Method.informative(m: Method) -> bool { m == .Kpi || m == .KpiGappy || m == .KpiSmartGap }
+
+fn Method.constant_too(m: Method) -> bool { m == .Kpic || m == .KpicGappy || m == .KpicSmartGap }
+
+fn Method.strict(m: Method) -> bool { m == .Strict || m == .Strictplus }
+
+/// ClipKIT counts unknown letters as gaps, and trimAl does not.
+fn Method.clipkit(m: Method) -> bool { m == .SmartGap || m == .Gappy || m.informative() || m.constant_too() }
+
+/// What to keep.
+@derive(Copy)
+pub struct Options {
+    method: Method = .None,
+    /// Share of gaps at which the gappy methods drop a column.
+    gaps: f64 = 0.9,
+    /// Least share of the sequences that have a letter.
+    present: f64 = 0.0,
+    /// Least likeness of the letters, 0 to 1.
+    alike: Option<f64> = .None,
+    /// Percent of the columns to keep in any case.
+    keep: f64 = 0.0,
+    /// Shortest run of columns to keep.
+    run: u64 = 1,
+    /// Drops columns only before the first and after the last one without gaps.
+    ends: bool = false,
+    /// None looks at the letters.
+    dna: Option<bool> = .None,
+}
+
+/// Why a column went.
+@derive(Copy, Eq, Show)
+pub enum Fate { Kept, Gaps, Unlike, Uninformative, Short }
+
+pub fn Fate.word(f: Fate) -> str {
+    match f { .Kept => "keep", .Gaps => "gaps", .Unlike => "unlike", .Uninformative => "uninformative", .Short => "short" }
+}
+
+pub struct Mask {
+    fate: Vec<Fate>,
+    /// Sequences without a letter, for each column.
+    gaps: Vec<u64>,
+    /// How alike the letters of each column are. Empty when nothing asked for it.
+    alike: Vec<f64>,
+    /// What was used in the end: `automated1` picks another one.
+    method: Method,
+    dna: bool,
+}
+
+pub fn Mask.columns(m: Mask) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..m.fate.len() { if m.fate[c] == .Kept { out.push(c) } }
+    out
+}
+
+/// Decides about every column.
+pub fn choose(a: gyrase.prune.Alignment, o: Options, threads: u64) -> Mask needs { std.tasks.Tasks } {
+    let n = a.len()
+    let m = Mask { fate: Vec.filled(a.columns, .Kept), gaps: [], alike: [], method: o.method, dna: o.dna ?? (a.unknown() == 'n') }
+    if n == 0 { return m }
+    let need = std.num.max(1, gyrase.prune.at_least(o.present, n))
+    let limit = o.alike ?? 0.0
+    if m.method.clipkit() {
+        m.census(a, threads)
+        need = match m.method {
+            .SmartGap | .KpicSmartGap => smart(m.gaps, n),
+            // Here ClipKIT keeps a column that sits right on the limit, and elsewhere it does not.
+            .KpiSmartGap => std.num.max(2, smart(m.gaps, n)) - 1,
+            .KpiGappy => std.num.max(1, gyrase.prune.at_least(1.0 - o.gaps, n)),
+            .Gappy | .KpicGappy => n + 1 - gyrase.prune.at_least(o.gaps, n),
+            _ => 1,
+        }
+    } else {
+        m.gaps = a.gaps(threads)
+        if m.method == .Nogaps { need = n }
+        if m.method == .Gappyout || m.method == .Automated1 || m.method.strict() { need = steepest(m.gaps, n) }
+        if m.method == .Automated1 || m.method.strict() || o.alike is .Some(_) {
+            let scores = likeness(a, m.dna, m.gaps, threads)
+            if m.method == .Automated1 { m.method = scores.advice(n) }
+            if m.method.strict() { limit = scores.limit(m.gaps, n, need) }
+            if m.method != .Gappyout { m.alike = scores.columns }
+        }
+    }
+    for c in 0..a.columns {
+        if m.fate[c] != .Kept { continue }
+        if n - m.gaps[c] < need { m.fate[c] = .Gaps } else if !m.alike.is_empty() && m.alike[c] < limit { m.fate[c] = .Unlike }
+    }
+    if m.method.strict() { m.mend() }
+    m.drop_short(match m.method {
+        .Strict => 5,
+        .Strictplus => std.num.clamp(a.columns / 100, 3, 12),
+        _ => o.run,
+    })
+    if o.ends { m.keep_inside(n) }
+    // A column of nothing but gaps never stays.
+    for c in 0..a.columns { if m.gaps[c] == n { m.fate[c] = .Gaps } }
+    m.restore(gyrase.prune.at_least(o.keep / 100.0, a.columns), n, o.present > 0.0 || o.alike is .None)
+    m
+}
+
+/// Counts the letters of every column, a strip at a time so that the counts stay in the cache.
+fn Mask.census(mut m: Mask, a: gyrase.prune.Alignment, threads: u64) needs { std.tasks.Tasks } {
+    let place: [u8; 256] = [0; 256]
+    for i in 0..26u64 { place[65 + i] = i.to_u8() + 1; place[97 + i] = i.to_u8() + 1 }
+    let unknown: [u8] = if m.dna { b"NXRYWSKMBDHV" } else { b"XBZJ" }
+    for b in unknown { place[b.to_u64()] = 0; place[b.to_u64() + 32] = 0 }
+    let strips = (a.columns + STRIP - 1) / STRIP
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.par_map_dynamic(gyrase.search.crew(threads, strips), 1) { _ =>
+        let mine: Vec<Column> = []
+        loop {
+            let first = next.fetch_add(STRIP, .Relaxed)
+            if first >= a.columns { break }
+            let width = std.num.min(STRIP, a.columns - first)
+            let seen = Vec.filled<u32>(width * 27, 0)
+            for r in 0..a.len() {
+                let line = a.row(r)[first..first + width]
+                for c in 0..width { seen[c * 27 + place[line[c].to_u64()].to_u64()] += 1 }
+            }
+            for c in 0..width {
+                let kinds = 0u64
+                let twice = 0u64
+                for n in seen.view_of()[c * 27 + 1..c * 27 + 27] {
+                    if n > 0 { kinds += 1 }
+                    if n > 1 { twice += 1 }
+                }
+                mine.push(Column { at: first + c, gaps: seen[c * 27].to_u64(), informative: twice >= 2, constant: kinds == 1 && twice == 1 })
+            }
+        }
+        mine
+    }
+    m.gaps = Vec.filled(a.columns, 0u64)
+    for part in parts {
+        for c in part {
+            m.gaps[c.at] = c.gaps
+            let good = c.informative || (c.constant && m.method.constant_too())
+            if !good && (m.method.informative() || m.method.constant_too()) { m.fate[c.at] = .Uninformative }
+        }
+    }
+}
+
+const STRIP: u64 = 512
+
+@derive(Copy)
+struct Column { at: u64, gaps: u64, informative: bool, constant: bool }
+
+/// The least number of letters by `gappyout`: just before the number of gaps climbs steepest, looking two steps
+/// ahead. The rounding of f32 is part of the rule, because it decides between steps that are equally steep.
+fn steepest(gaps: [u64], n: u64) -> u64 {
+    let (levels, count) = tally(gaps, n)
+    let k = levels.len()
+    if k < 4 { return std.num.max(1, n - levels[0]) }
+    let limit = levels[0]
+    let best = -1.0f64
+    for i in 1..k - 2 {
+        let before = std.num.max(i, 2) - 2
+        let ratio = (climb(levels, count, n, gaps.len(), i) / climb(levels, count, n, gaps.len(), before)).to_f64()
+        if ratio > best { best = ratio; limit = levels[i] }
+    }
+    std.num.max(1, n - limit)
+}
+
+fn climb(levels: [u64], count: [u64], n: u64, columns: u64, i: u64) -> f32 {
+    let rise = (levels[i + 2] - levels[i]).to_f32() / n.to_f32()
+    rise / ((count[i + 1] + count[i + 2]).to_f32() / columns.to_f32())
+}
+
+/// The numbers of gaps that occur, fewest first, and how many columns have each.
+fn tally(gaps: [u64], n: u64) -> (Vec<u64>, Vec<u64>) {
+    let seen = Vec.filled(n + 1, 0u64)
+    for g in gaps { seen[g] += 1 }
+    let levels: Vec<u64> = []
+    let count: Vec<u64> = []
+    for g in 0..n + 1 { if seen[g] > 0 { levels.push(g); count.push(seen[g]) } }
+    if levels.is_empty() { levels.push(0); count.push(0) }
+    (levels, count)
+}
+
+@derive(Copy)
+struct Bend { gaps: u64, share: f64, sum: f64 }
+
+/// The least number of letters by `smart-gap`: where the curve of columns against gaps bends most. ClipKIT
+/// rounds the share of gaps to four places, so in tall alignments several numbers of gaps are one point.
+fn smart(gaps: [u64], n: u64) -> u64 {
+    let (levels, count) = tally(gaps, n)
+    let curve: Vec<Bend> = []
+    let sum = 0.0f64
+    let i = levels.len()
+    while i > 0 {
+        i -= 1
+        let share = std.f64.round_ties_even(levels[i].to_f64() / n.to_f64() * 10000.0) / 10000.0
+        sum += count[i].to_f64() / gaps.len().to_f64()
+        if !curve.is_empty() && curve[curve.len() - 1].share == share { curve.truncate(curve.len() - 1) }
+        curve.push(Bend { gaps: levels[i], share, sum })
+    }
+    if curve.len() <= 2 { return 1 }
+    let best = -1.0f64
+    let limit = levels[levels.len() - 1]
+    for k in 0..std.num.max(1u64, (curve.len() - 3) / 2) {
+        let first = (curve[k + 1].sum - curve[k].sum) / (curve[k].share - curve[k + 1].share)
+        let second = (curve[k + 2].sum - curve[k + 1].sum) / (curve[k + 1].share - curve[k + 2].share)
+        let bend = std.f64.abs(first - second)
+        if bend > best { best = bend; limit = curve[k].gaps }
+    }
+    n + 1 - limit
+}
+
+/// Takes back a dropped column when most of its neighbours, two on each side, stay.
+fn Mask.mend(mut m: Mask) {
+    let w = m.fate.len()
+    let kept = Vec.filled(w, 0u64)
+    for c in 0..w { if m.fate[c] == .Kept { kept[c] = 1 } }
+    for c in 0..w {
+        if kept[c] == 1 { continue }
+        let near = 0u64
+        for k in std.num.max(c, 2) - 2..std.num.min(c + 3, w) { near += kept[k] }
+        let edge = c == 0 || c + 1 == w
+        if near >= 3 || (edge && near == 2) || (c == 1 && w >= 3 && kept[0] + kept[2] == 2) { m.fate[c] = .Kept }
+    }
+}
+
+fn Mask.drop_short(mut m: Mask, least: u64) {
+    let c = 0u64
+    while c < m.fate.len() {
+        if m.fate[c] != .Kept { c += 1; continue }
+        let from = c
+        while c < m.fate.len() && m.fate[c] == .Kept { c += 1 }
+        if c - from < least { for k in from..c { m.fate[k] = .Short } }
+    }
+}
+
+/// Keeps everything between the first and the last column without gaps.
+fn Mask.keep_inside(mut m: Mask, n: u64) {
+    let first = 0u64
+    while first < m.gaps.len() && m.gaps[first] > 0 { first += 1 }
+    if first == m.gaps.len() { return }
+    let last = m.gaps.len() - 1
+    while m.gaps[last] > 0 { last -= 1 }
+    for c in first..last + 1 { if m.gaps[c] < n { m.fate[c] = .Kept } }
+}
+
+/// Takes back the best dropped columns until `goal` stay: those with the fewest gaps if `by_gaps`, then, where the
+/// likeness is known, the most alike and those next to the longest run, then the most central.
+fn Mask.restore(mut m: Mask, goal: u64, n: u64, by_gaps: bool) {
+    let w = m.fate.len()
+    let kept = 0u64
+    let beside = Vec.filled(w, 0u64)
+    let c = 0u64
+    while c < w {
+        if m.fate[c] != .Kept { c += 1; continue }
+        let from = c
+        while c < w && m.fate[c] == .Kept { c += 1 }
+        kept += c - from
+        if from > 0 { beside[from - 1] = std.num.max(beside[from - 1], c - from) }
+        if c < w { beside[c] = c - from }
+    }
+    if kept >= goal { return }
+    let dropped: Vec<u64> = []
+    for k in 0..w { if m.fate[k] != .Kept && m.gaps[k] < n { dropped.push(k) } }
+    dropped.sort_by { a, b =>
+        if by_gaps && m.gaps[a] != m.gaps[b] { m.gaps[a].cmp(m.gaps[b]) }
+        else if !m.alike.is_empty() && m.alike[a] != m.alike[b] { if m.alike[a] > m.alike[b] { .Less } else { .Greater } }
+        else if !m.alike.is_empty() && beside[a] != beside[b] { beside[b].cmp(beside[a]) }
+        else { from_middle(a, w).cmp(from_middle(b, w)) }
+    }
+    for k in dropped.view_of()[0..std.num.min(goal - kept, dropped.len())] { m.fate[k] = .Kept }
+}
+
+fn from_middle(c: u64, w: u64) -> u64 { if c < w / 2 { w / 2 - c } else { c - w / 2 } }

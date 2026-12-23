@@ -63,12 +63,10 @@ pub fn Alignment.add(mut a: Alignment, name: [u8], seq: [u8]) fails { Uneven } {
     a.ends.push(a.names.len())
 }
 
-pub fn load(path: str) -> Alignment
+/// The records that `reader` has left, as rows.
+pub fn gather(mut reader: gyrase.stream.Reader, input: gyrase.stream.Input, path: str) -> Alignment
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, gyrase.stream.Broken } {
-    let input = gyrase.stream.Input.open(path)?
-    defer input.close()
-    let reader = gyrase.stream.Reader.new(input, path)?
     let rec = gyrase.fastx.Record.new()
     let a = Alignment.new()
     while reader.next(input, mut rec)? {
@@ -139,6 +137,13 @@ pub fn Alignment.prune(a: Alignment, residue: f64, sequence: f64, threads: u64) 
     let columns: Vec<u64> = []
     for c in 0..a.columns { if filled[c] != 0 { columns.push(c) } }
     Kept { rows, columns }
+}
+
+/// How many rows have a gap in each column.
+pub fn Alignment.gaps(a: Alignment, threads: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = []
+    for n in a.count('x', threads).gap.view_of()[0..a.columns] { out.push(n.to_u64()) }
+    out
 }
 
 /// Gaps and unknowns of every column.

@@ -54,6 +54,16 @@ pub struct Reader {
 pub fn Reader.new(input: Input, path: str) -> Reader
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Broken } {
+    let r = Reader.start(input, path)?
+    r.begin()?
+    r
+}
+
+/// Starts to read a file that may hold something else than sequences: look at what is [[ahead]], then go on with
+/// either [[begin]] and [[next]] or [[rest]].
+pub fn Reader.start(input: Input, path: str) -> Reader
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
     let r = Reader {
         path: path.clone(),
         buf: std.bytes.Bytes.with_capacity(WINDOW * 2),
@@ -78,8 +88,23 @@ pub fn Reader.new(input: Input, path: str) -> Reader
         r.inflate(input, true)?
     }
     while !r.last && gyrase.fastx.skip_blank(r.buf, 0) + 3 > r.buf.len() { r.more(input)? }
-    r.cur = try { gyrase.fastx.open(r.buf)? } catch { e => fail r.broken(e) }
     r
+}
+
+/// Finds the first record.
+pub fn Reader.begin(mut r: Reader) fails { Broken } {
+    r.cur = try { gyrase.fastx.open(r.buf)? } catch { e => fail r.broken(e) }
+}
+
+/// What has been read and not used yet, unzipped.
+pub fn Reader.ahead(r: Reader) -> [u8] { r.buf.view_of() }
+
+/// Everything to the end of the input, unzipped.
+pub fn Reader.rest(mut r: Reader, input: Input) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Broken } {
+    while !r.last { r.more(input)? }
+    std.mem.replace(mut r.buf, std.bytes.Bytes.new())
 }
 
 pub fn Reader.format(r: Reader) -> gyrase.fastx.Format { r.cur.format }

@@ -1,0 +1,182 @@
+/// How alike the letters of a column are, by trimAl's score: the mean distance of its pairs of letters in
+/// BLOSUM62, where the pairs of two sequences count less the more alike the sequences are.
+namespace gyrase.trim
+
+pub struct Likeness {
+    /// For each column, 1 when all letters are the same.
+    columns: Vec<f64>,
+    /// Mean identity of all pairs of sequences.
+    mean: f64,
+    /// Mean identity of each sequence and the one most like it.
+    nearest: f64,
+}
+
+/// The place of a letter that has none in the matrix.
+const NONE: u8 = 20
+/// Shares of the work. Always the same number, so that sums round the same way on every machine.
+const SHARES: u64 = 32
+
+/// Sequences that differ, and how often each occurs. Copies have the same distance to everything else.
+struct Different { rows: Vec<u64>, copies: Vec<u64> }
+
+fn different(a: gyrase.prune.Alignment) -> Different {
+    let d = Different { rows: [], copies: [] }
+    let seen: Map<u64, u64> = Map.new()
+    for row in 0..a.len() {
+        let line = a.row(row)
+        let key = std.hash.wyhash(line, 0)
+        if seen.get_cloned(key) is .Some(at) { if line == a.row(d.rows[at]) { d.copies[at] += 1; continue } }
+        seen.insert(key, d.rows.len())
+        d.rows.push(row)
+        d.copies.push(1)
+    }
+    d
+}
+
+/// The distance of two letters, and whether both have one. 21 by 21, with nothing for [[NONE]].
+struct Distances { far: Vec<f64>, both: Vec<f64> }
+
+fn distances(dna: bool) -> Distances {
+    let d = Distances { far: Vec.filled(441, 0.0f64), both: Vec.filled(441, 0.0f64) }
+    let n = if dna { 4u64 } else { 20 }
+    for i in 0..n { for j in 0..n {
+        let sum = 0.0f64
+        if dna { sum = if i == j { 0.0 } else { 2.0 } } else {
+            for k in 0..n {
+                let by = (gyrase.align.BLOSUM62[k * 24 + i] - gyrase.align.BLOSUM62[k * 24 + j]).to_f64()
+                sum += by * by
+            }
+        }
+        d.far[i * 21 + j] = std.f64.sqrt(sum)
+        d.both[i * 21 + j] = 1.0
+    } }
+    d
+}
+
+/// The places of the letters in the matrix, in rows of `stride`.
+fn encode(a: gyrase.prune.Alignment, rows: [u64], stride: u64, dna: bool) -> Vec<u8> {
+    let place: [u8; 256] = [NONE; 256]
+    let letters: [u8] = if dna { b"ACGTU" } else { b"ARNDCQEGHILKMFPSTWYV" }
+    for i in 0..letters.len() {
+        let code = if dna { std.num.min(i, 3) } else { i }
+        place[letters[i].to_u64()] = code.to_u8()
+        place[letters[i].to_u64() + 32] = code.to_u8()
+    }
+    let out = Vec.filled(rows.len() * stride, NONE)
+    for i in 0..rows.len() {
+        let line = a.row(rows[i])
+        for c in 0..line.len() { out[i * stride + c] = place[line[c].to_u64()] }
+    }
+    out
+}
+
+struct Sums { share: u64, far: Vec<f64>, weight: Vec<f64>, identity: f64, nearest: Vec<f64> }
+
+/// The time grows with the square of the number of different sequences. The memory does not.
+fn likeness(a: gyrase.prune.Alignment, dna: bool, gaps: [u64], threads: u64) -> Likeness needs { std.tasks.Tasks } {
+    let w = a.columns
+    let d = different(a)
+    let stride = (w + 15) / 16 * 16
+    let codes = encode(a, d.rows, stride, dna)
+    let table = distances(dna)
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.par_map_dynamic(gyrase.search.crew(threads, std.num.min(SHARES, d.rows.len())), 1) { _ =>
+        let mine: Vec<Sums> = []
+        loop {
+            let share = next.fetch_add(1, .Relaxed)
+            if share >= SHARES { break }
+            let s = Sums { share, far: Vec.filled(w, 0.0), weight: Vec.filled(w, 0.0), identity: 0.0, nearest: Vec.filled(d.rows.len(), 0.0) }
+            let i = share
+            while i < d.rows.len() {
+                let x = codes.view_of()[i * stride..(i + 1) * stride]
+                if d.copies[i] > 1 && identity(x, x) > 0.0 {
+                    s.identity += (d.copies[i] * (d.copies[i] - 1) / 2).to_f64()
+                    s.nearest[i] = 1.0
+                }
+                for j in 0..i {
+                    let y = codes.view_of()[j * stride..(j + 1) * stride]
+                    let same = identity(x, y)
+                    if same < 0.0 { continue }
+                    let pairs = (d.copies[i] * d.copies[j]).to_f64()
+                    s.identity += same * pairs
+                    s.nearest[i] = std.num.max(s.nearest[i], same)
+                    s.nearest[j] = std.num.max(s.nearest[j], same)
+                    s.add(x, y, (1.0 - same) * pairs, table)
+                }
+                i += SHARES
+            }
+            mine.push(s)
+        }
+        mine
+    }
+    let all: Vec<Sums> = []
+    for part in move parts { all.append_move(move part) }
+    all.sort_by { p, q => p.share.cmp(q.share) }
+    let n = a.len()
+    let out = Likeness { columns: Vec.with_capacity(w), mean: 1.0, nearest: 0.0 }
+    let total = 0.0f64
+    for s in all { total += s.identity }
+    if n > 1 { out.mean = 2.0 * total / (n * (n - 1)).to_f64() }
+    for i in 0..d.rows.len() {
+        let most = 0.0f64
+        for s in all { most = std.num.max(most, s.nearest[i]) }
+        out.nearest += most * d.copies[i].to_f64() / n.to_f64()
+    }
+    for c in 0..w {
+        let far = 0.0f64
+        let weight = 0.0f64
+        for s in all { far += s.far[c]; weight += s.weight[c] }
+        // Four gaps in five are too many to judge by.
+        out.columns.push(if (n - gaps[c]) * 5 <= n { 0.0 } else if weight == 0.0 { 1.0 } else { std.f64.exp(-far / weight) })
+    }
+    out
+}
+
+/// Share of the columns with a letter in either that have the same letter in both. Less than 0 without any.
+fn identity(x: [u8], y: [u8]) -> f64 {
+    let one = std.simd.u8x16.splat(1)
+    let zero = std.simd.u8x16.splat(0)
+    let same = std.simd.u32x4.splat(0)
+    let any = std.simd.u32x4.splat(0)
+    let at = 0u64
+    while at < x.len() {
+        let u = std.simd.u8x16.load(x, at)
+        let v = std.simd.u8x16.load(y, at)
+        let some = std.simd.u8x16.select(std.simd.u8x16.in_range(std.simd.u8x16.min(u, v), 0, NONE - 1), one, zero)
+        any = std.simd.u8x16.udot(any, some, one)
+        same = std.simd.u8x16.udot(same, std.simd.u8x16.select(u == v, some, zero), one)
+        at += 16
+    }
+    let hits = 0u64
+    let all = 0u64
+    for n in std.simd.u32x4.to_array(same) { hits += n.to_u64() }
+    for n in std.simd.u32x4.to_array(any) { all += n.to_u64() }
+    if all == 0 { -1.0 } else { hits.to_f64() / all.to_f64() }
+}
+
+fn Sums.add(mut s: Sums, x: [u8], y: [u8], weight: f64, table: Distances) {
+    if weight == 0.0 { return }
+    for c in 0..s.far.len() {
+        let pair = x[c].to_u64() * 21 + y[c].to_u64()
+        s.far[c] += weight * table.far[pair]
+        s.weight[c] += weight * table.both[pair]
+    }
+}
+
+/// What `automated1` picks for `n` sequences.
+fn Likeness.advice(l: Likeness, n: u64) -> Method {
+    if l.mean >= 0.55 || (l.mean > 0.38 && (n <= 20 || (l.nearest > 0.5 && l.nearest < 0.65))) { .Gappyout } else { .Strict }
+}
+
+/// The least likeness by `strict`: between the scores that a fifth and four fifths of the columns stay under,
+/// a tenth of the way on a log scale.
+fn Likeness.limit(l: Likeness, gaps: [u64], n: u64, need: u64) -> f64 {
+    let ranked: Vec<u64> = []
+    // The bits of numbers that are not negative sort like the numbers.
+    for c in 0..l.columns.len() { if n - gaps[c] >= need { ranked.push(std.f64.to_bits(l.columns[c])) } }
+    if ranked.len() < 6 { return 0.0 }
+    ranked.sort()
+    let low = std.f64.from_bits(ranked[ranked.len() / 5 + 1])
+    let high = std.f64.from_bits(ranked[ranked.len() * 4 / 5 + 1])
+    if low == high || low == 0.0 { low } else { std.f64.exp(0.9 * std.f64.ln(low) + 0.1 * std.f64.ln(high)) }
+}

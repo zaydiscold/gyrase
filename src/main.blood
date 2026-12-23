@@ -62,15 +62,17 @@ pub struct PruneArgs {
     sequence: f64,
     @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
     threads: u64,
-    @cli.Command(short: "w", help: "Letters per line, 0 for one line", default: "60")
+    @cli.Command(short: "w", help: "Letters per line of FASTA, 0 for one line", default: "60")
     width: u64,
-    @cli.Command(positional: true, help: "Aligned FASTA file")
+    @cli.Command(help: "Format to write", default: "fasta")
+    to: gyrase.formats.Format,
+    @cli.Command(positional: true, help: "Alignment in FASTA, PHYLIP, Clustal, NEXUS or Stockholm format")
     file: str,
 }
 
 /// Fast biology on sequence files.
 @derive(cli.Command)
-@cli.Command(name: "gyrase", version: "0.3.0")
+@cli.Command(name: "gyrase", version: "0.4.0")
 pub enum Command {
     @cli.Command(help: "Count, length, N50, GC and quality of each file")
     Stats { args: StatsArgs },
@@ -96,6 +98,8 @@ pub enum Command {
     Dedup { args: gyrase.umi.Args },
     @cli.Command(help: "Drop sequences that line up badly from an alignment")
     Prune { args: PruneArgs },
+    @cli.Command(help: "Drop the columns of an alignment that say little")
+    Trim { args: gyrase.trim.Args },
 }
 
 fn run(c: Command, mut out: std.bytes.Bytes)
@@ -114,6 +118,7 @@ fn run(c: Command, mut out: std.bytes.Bytes)
         .Antibody { args: a } => gyrase.antibody.run(a, mut out)?,
         .Dedup { args: a } => gyrase.umi.run(a)?,
         .Prune { args: a } => prune(a, mut out)?,
+        .Trim { args: a } => gyrase.trim.run(a, mut out)?,
     }
 }
 
@@ -293,15 +298,20 @@ fn prune(a: PruneArgs, mut out: std.bytes.Bytes)
     // Written so that a NaN is refused too.
     if !(a.residue >= 0.0 && a.residue <= 1.0) { fail gyrase.command.Refused { why: "--residue must be 0 to 1" } }
     if !(a.sequence >= 0.0 && a.sequence <= 100.0) { fail gyrase.command.Refused { why: "--sequence must be 0 to 100" } }
-    let aligned = gyrase.prune.load(a.file)?
-    let kept = aligned.prune(a.residue, a.sequence, if a.threads == 0 { 256 } else { a.threads })
+    let aligned = gyrase.formats.read(a.file)?
+    let kept = aligned.prune(a.residue, a.sequence, gyrase.command.threads(a.threads))
+    let names: Vec<[u8]> = []
+    for row in kept.rows { names.push(aligned.name(row)) }
+    let sheet = gyrase.formats.Sheet.new(a.to, names, a.width)?
+    sheet.head(kept.columns.len(), aligned.unknown() == 'n', mut out)
     let line = std.bytes.Bytes.new()
-    for row in kept.rows {
+    for i in 0..kept.rows.len() {
         line.clear()
-        aligned.cut(row, kept.columns, mut line)
-        gyrase.fastx.write_fasta(aligned.name(row), line, a.width, mut out)
+        aligned.cut(kept.rows[i], kept.columns, mut line)
+        sheet.row(i, line, mut out)
         if !gyrase.command.flush(mut out)? { return }
     }
+    sheet.foot(mut out)
     if kept.rows.is_empty() && aligned.len() > 0 {
         std.sys.Stdio.eprintln("gyrase: warning: ${a.file}: no sequence reached ${a.sequence}% at an overlap of ${a.residue}")
     }

@@ -1,7 +1,7 @@
-/// The only native calls are to Metal, for `search --gpu` on a Mac.
+/// The only native calls are to Metal, for `search` on a Mac.
 Package {
     name: "gyrase"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "gyrase.main"
     ffi: Ffi {
         symbols: [
