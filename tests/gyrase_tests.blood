@@ -329,7 +329,8 @@ test "a damaged file is named in the complaint" {
 
 /// The best hits when every entry is scored in full, by the processor.
 fn full(l: gyrase.search.Library, query: [u8], top: u64, threads: u64) -> Vec<gyrase.search.Hit> needs { std.tasks.Tasks } {
-    gyrase.search.best_first(l.scan(gyrase.align.classes(query, gyrase.align.class_table()), l.order, threads), top)
+    let rows = gyrase.align.classes(query, gyrase.align.class_table())
+    gyrase.search.best_first(l.scan(rows, gyrase.search.in_full(l.order, rows.len()), false, threads), top)
 }
 
 /// Every score of `query` against `targets`, in order.
@@ -408,6 +409,54 @@ test "a library read in pieces of any size is the same library" {
     }
 }
 
+/// Whether two libraries hold the same entries.
+fn same_library(a: gyrase.search.Library, b: gyrase.search.Library) -> bool {
+    if a.len() != b.len() || a.letters != b.letters { return false }
+    for i in 0..a.len() { if a.id(i) != b.id(i) || a.codes(i) != b.codes(i) || a.entries[i].most != b.entries[i].most { return false } }
+    true
+}
+
+test "a prepared library is the library it was made from" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        let file = b">one two\nAAUU*\n>empty\n>three\nBZX\n>four\nWWW\n>\nK\n"
+        std.sys.Fs.write("/l.fa", file.to_vec())?
+        let plain = gyrase.search.load("/l.fa", 1)?
+        plain.write_index("/l.gyr")?
+        assert same_library(plain, gyrase.search.load("/l.gyr", 3)?)
+        // In many parts.
+        let .Some(parts) = gyrase.search.load_pieces("/l.fa", 7, 3)? else { assert false; return }
+        parts.write_index("/l.gyr")?
+        assert same_library(plain, gyrase.search.load("/l.gyr", 3)?)
+        // An index of an index, and of nothing.
+        gyrase.search.load("/l.gyr", 2)?.write_index("/again.gyr")?
+        assert same_library(plain, gyrase.search.load("/again.gyr", 1)?)
+        gyrase.search.Library.new().write_index("/none.gyr")?
+        assert gyrase.search.load("/none.gyr", 2)?.len() == 0
+    }
+}
+
+test "a damaged prepared library is refused, wherever the damage is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/l.fa", b">one\nACDEFGH\n>two\nWWW\n".to_vec())?
+        gyrase.search.load("/l.fa", 1)?.write_index("/l.gyr")?
+        let good = std.sys.Fs.read("/l.gyr")?
+        let refused = 0u64
+        for n in 32..good.len() {
+            std.sys.Fs.write("/bad.gyr", good[0..n].to_vec())?
+            refused += try { let _ = gyrase.search.load("/bad.gyr", 2)?; 0u64 } catch { gyrase.stream.Broken { .. } => 1, _ => ? }
+        }
+        assert refused == good.len() - 32
+        // A changed byte is refused or read as another library, but never crashes. 6 bytes of names and 12 of
+        // residues, padding included, may hold anything a name or a residue can be.
+        for at in 8..good.len() { for v in [0u8, 1, 25, 255] {
+            let bad = good.clone()
+            bad[at] = v
+            std.sys.Fs.write("/bad.gyr", bad)?
+            try { let l = gyrase.search.load("/bad.gyr", 2)?; l.arrange() } catch { gyrase.stream.Broken { .. } => (), _ => ? }
+        } }
+    }
+}
+
 test "a damaged library is left to the reader that can name the record" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/bad.fa", b">a\nWWWW\n>b\nW\x01W\n>c\nW\n".to_vec())?
@@ -428,9 +477,10 @@ test "entries are ordered by length, then by place in the file" {
     l.add(b"t", longer)?
     l.add(b"t", b"AA")?
     l.add(b"t", long)?
-    assert l.longest_first(0, 100000) == [4u64, 1, 6, 3, 0, 5, 2]
-    assert l.longest_first(1, 69999) == [3u64, 0, 5]
-    assert l.longest_first(70001, 100000) == [4u64]
+    l.arrange()
+    let order: Vec<u64> = []
+    for c in l.order { order.push(c.entry) }
+    assert order == [4u64, 1, 6, 3, 0, 5, 2] && l.longest() == 70001
 }
 
 test "half floats hold every score below the rerun limit" {
@@ -443,24 +493,39 @@ test "sixteen by sixteen letters are turned in place" {
     let seed = 3u64
     for n in 0..40u64 { l.add(b"t", letters_from(mut seed, 40 - n, 24))? }
     for count in 1..17u64 {
-        let ids: Vec<u64> = []
-        for k in 0..count { ids.push(k * 2) }
+        // Every third one is cut short.
+        let list: Vec<gyrase.search.Target> = []
+        for k in 0..count { list.push(gyrase.search.Target { entry: k * 2, letters: if k % 3 == 2 { 7 } else { 40 - k * 2 } }) }
         let packed: Vec<u8> = []
-        l.interleave(ids, mut packed)
+        l.interleave(list, mut packed)
         assert packed.len() == 640
         for j in 0..40u64 { for k in 0..16u64 {
-            let want = if k < count && j < l.letters_of(ids[k]) { l.codes(ids[k])[j] } else { 24u8 }
+            let want = if k < count && j < list[k].letters { l.codes(k * 2)[j] } else { 24u8 }
             assert packed[j * 16 + k] == want
         } }
     }
 }
 
-test "a list shared from both ends gives every entry to exactly one side" {
+test "a list shared from both ends gives every target to exactly one side" {
+    let jobs: Vec<gyrase.search.Job> = []
+    for (first, last) in [(0u64, 90u64), (90, 90), (90, 100)] { jobs.push(gyrase.search.Job { from: 0, to: 1, first, last }) }
     let b = gyrase.search.Between.new(3, 100)
-    assert b.take(10, true) == (3u64, 13u64) && b.take(16, false) == (84u64, 100u64)
+    // Nobody gets targets of two jobs at once.
+    let front = b.take(10, true, jobs)
+    let back = b.take(16, false, jobs)
+    assert front.0 == 3 && front.1 == 13 && front.2.first == 0 && back.0 == 90 && back.1 == 100 && back.2.first == 90
+    let next = b.take(6, false, jobs)
+    assert next.0 == 84 && next.1 == 90 && next.2.last == 90 && next.2.first == 0
     assert b.take_until(80) && !b.take_until(85)
     assert b.left() == (80u64, 84u64)
-    assert b.take(16, false) == (80u64, 84u64) && b.take(16, true).0 == b.take(16, false).1
+    let rest = b.take(16, true, jobs)
+    assert rest.0 == 80 && rest.1 == 84
+    let none = b.take(16, false, jobs)
+    assert none.0 == none.1
+    let c = gyrase.search.Between.new(85, 100)
+    let first = c.take(16, true, jobs)
+    let second = c.take(16, true, jobs)
+    assert first.1 == 90 && second.0 == 90 && second.1 == 100 && second.2.first == 90
 }
 
 /// A library of unrelated letters with relatives of `query` in it: pieces of it, changed here and there, some
@@ -506,6 +571,50 @@ fn hunt_mismatches(mode: gyrase.gpu.Use, size: u64) -> u64
         } }
     }
     wrong
+}
+
+/// The words of `query` whose five rows an alignment lines up with five letters of the same groups.
+fn words_in(query: [u8], target: [u8], w: gyrase.align.Alignment) -> u64 {
+    let words = 0u64
+    let run = 0u64
+    let i = w.query_from
+    let j = w.target_from
+    for step in w.steps {
+        if step == 'I' { i += 1; run = 0; continue }
+        if step == 'D' { j += 1; run = 0; continue }
+        let same = gyrase.search.KIN[(query[i] & 31).to_u64()] == gyrase.search.KIN[(target[j] & 31).to_u64()]
+        run = if same { run + 1 } else { 0 }
+        if run >= gyrase.search.WORD { words += 1 }
+        i += 1
+        j += 1
+    }
+    words
+}
+
+test "an alignment keeps at least the words its score calls for" (seed: u64, mut random: std.Tape) {
+    let classes = gyrase.align.class_table()
+    let query: Vec<u8> = []
+    for _ in 0..random.pick(60) + 5 { query.push(gyrase.align.ALPHABET[random.pick(24)]) }
+    // A copy with changes, gaps and additions.
+    let target: Vec<u8> = []
+    let rate = random.pick(12) + 2
+    for r in query {
+        let what = random.pick(rate * 3)
+        if what == 0 { continue }
+        if what == 1 { target.push(gyrase.align.ALPHABET[random.pick(24)]) }
+        target.push(if what < 5 { gyrase.align.ALPHABET[random.pick(24)] } else { r })
+    }
+    let w = gyrase.align.align(query, target, gyrase.align.PROTEIN)?
+    let rows = gyrase.align.classes(query, classes)
+    let codes = gyrase.align.classes(target, classes)
+    let need = gyrase.search.words_kept(rows, gyrase.search.earn(rows) - w.score)
+    let kept = words_in(rows, codes, w)
+    assert kept >= need
+    // The fast count never finds fewer than there are.
+    let l = gyrase.search.Library.new()
+    l.add(b"t", target)?
+    let counted: Vec<u16> = provide { std.tasks.Tasks.Deterministic } { l.shared_words(rows, 1) }
+    assert counted[0].to_u64() >= kept
 }
 
 test "leaving out entries that cannot win changes nothing" {

@@ -1,0 +1,381 @@
+/// Protein libraries: reading them from FASTA, and from the prepared files that `gyrase index` writes.
+namespace gyrase.search
+
+/// Letters one target may have, so that the highest possible score fits an i32.
+pub const MAX_LETTERS: u64 = 195225786
+
+/// Scores 4 below zero against every residue, so it can never raise a score.
+const PAD: u8 = 24
+
+/// Where one sequence lies in `parts[part]`. Nothing can score more than `most` against it.
+@derive(Copy)
+struct Entry { part: u64, id: u64, id_end: u64, at: u64, letters: u64, most: i32 }
+
+/// Sequences that were read together. Residues are kept as rows of BLOSUM62, padded to whole words.
+struct Part { index: u64, entries: Vec<Entry>, ids: std.bytes.Bytes, codes: Vec<u8> }
+
+/// An entry that may still be a hit. No alignment with it scores more than `most`.
+@derive(Copy)
+pub struct Candidate { entry: u64, letters: u64, most: i32 }
+
+pub struct Library {
+    /// Letters in all entries together.
+    letters: u64,
+    priv entries: Vec<Entry>,
+    priv parts: Vec<Part>,
+    priv order: Vec<Candidate>,   // every entry, longest first
+    priv classes: [u8; 256],
+}
+
+@derive(Copy)
+pub struct TooLong { letters: u64 }
+
+pub fn Library.new() -> Library {
+    Library { letters: 0, entries: [], parts: [], order: [], classes: gyrase.align.class_table() }
+}
+
+pub fn Library.len(l: Library) -> u64 { l.entries.len() }
+
+pub fn Library.id(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].ids.view_of()[e.id..e.id_end]
+}
+
+/// The residues of an entry as rows of BLOSUM62.
+pub fn Library.codes(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].codes.view_of()[e.at..e.at + e.letters]
+}
+
+/// The residues of an entry as letters. Those the matrix lacks come back as X.
+pub fn Library.residues(l: Library, entry: u64) -> Vec<u8> {
+    let codes = l.codes(entry)
+    let out = Vec.with_capacity<u8>(codes.len())
+    for c in codes { out.push(gyrase.align.ALPHABET[c.to_u64()]) }
+    out
+}
+
+/// Letters in the longest entry, once arranged.
+pub fn Library.longest(l: Library) -> u64 { if l.order.is_empty() { 0 } else { l.order[0].letters } }
+
+/// The codes of an entry, padded to whole words.
+pub fn Library.whole_words(l: Library, entry: u64) -> [u8] {
+    let e = l.entries[entry]
+    l.parts[e.part].codes.view_of()[e.at..e.at + (e.letters + 3) / 4 * 4]
+}
+
+pub fn Library.letters_of(l: Library, entry: u64) -> u64 { l.entries[entry].letters }
+
+/// The highest score of each residue against any other. Two spare places keep index checks out of the loops.
+const MOST: [i32; 32] = [
+    4, 5, 6, 6, 9, 5, 5, 6, 8, 4, 4, 5, 5, 6, 7, 4, 5, 11, 7, 4, 4, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+fn Part.new(index: u64) -> Part { Part { index, entries: [], ids: std.bytes.Bytes.new(), codes: [] } }
+
+fn Part.add(mut p: Part, id: [u8], seq: [u8], classes: [u8; 256]) fails { TooLong } {
+    if seq.len() > MAX_LETTERS { fail TooLong { letters: seq.len() } }
+    let at = p.codes.len()
+    p.codes.resize_u8(at + (seq.len() + 3) / 4 * 4, PAD)
+    let most = 0i32
+    let codes = p.codes.slice_mut(at, at + seq.len())
+    for j in 0..seq.len() {
+        let c = classes[seq[j].to_u64()]
+        codes[j] = c
+        most += MOST[(c & 31).to_u64()]
+    }
+    let from = p.ids.len()
+    p.ids.push_bytes(id)
+    p.entries.push(Entry { part: p.index, id: from, id_end: p.ids.len(), at, letters: seq.len(), most })
+}
+
+/// Adds one sequence. [[load]] reads a whole file.
+pub fn Library.add(mut l: Library, id: [u8], seq: [u8]) fails { TooLong } {
+    if l.parts.is_empty() { l.parts.push(Part.new(0)) }
+    let last = l.parts.len() - 1
+    l.parts[last].add(id, seq, l.classes)?
+    l.entries.push(l.parts[last].entries[l.parts[last].entries.len() - 1])
+    l.letters += seq.len()
+}
+
+/// How much of a file one thread reads at a time.
+const PIECE: u64 = 4194304
+const BUCKETS: u64 = 65536
+
+/// Reads a library. All threads share a prepared file or plain FASTA; one reads anything else (gzip, FASTQ, a pipe).
+pub fn load(path: str, threads: u64) -> Library
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    if load_index(path, threads)? is .Some(l) { return l }
+    if load_pieces(path, PIECE, threads)? is .Some(l) { return l }
+    let l = Library.new()
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, path)?
+    let rec = gyrase.fastx.Record.new()
+    while reader.next(input, mut rec)? {
+        try { l.add(rec.id(), rec.seq)? } catch {
+            TooLong { letters } => fail gyrase.stream.Broken { path: path.clone(), why: "a sequence of $letters letters is over the limit of $MAX_LETTERS" },
+        }
+    }
+    l
+}
+
+/// Reads a FASTA file in pieces of `size` bytes, each by whichever thread is free. None for a small file,
+/// for anything that is not plainly FASTA, and for a damaged file: reading that in order names the record.
+pub fn load_pieces(path: str, size: u64, threads: u64) -> Option<Library>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    // Opening a pipe twice would lose data, so look before opening.
+    if path == "-" || path.starts_with("/dev/") { return .None }
+    let about = std.sys.Fs.stat(path)?
+    if about.kind != .File || about.len <= size { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1, mut head)?
+    if head.view_of() != b">" { return .None }
+    let count = (about.len + size - 1) / size
+    let next = std.sync.Atomic.new(0u64)
+    let read = std.tasks.par_map_dynamic(crew(threads, count), 1) { _ =>
+        let mine: Vec<Part> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            let part = Part.new(i)
+            try { read_piece(fd, i * size, size, mut part)? } catch {
+                gyrase.fastx.Bad { .. } => break,
+                TooLong { .. } => break,
+                std.sys.IoError { .. } => break,
+            }
+            mine.push(part)
+        }
+        mine
+    }
+    let parts = Vec.with_capacity<Part>(count)
+    for mine in mut read { parts.append_move(std.mem.replace(mut mine, [])) }
+    if parts.len() != count { return .None }
+    .Some(joined(parts))
+}
+
+/// One number for each thread that shares `jobs` jobs.
+pub fn crew(threads: u64, jobs: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(threads, jobs) { out.push(i) }
+    out
+}
+
+/// Reads the records whose `>` lies in the `size` bytes at `from`, however far the last one runs on.
+fn read_piece(fd: std.os.Fd, from: u64, size: u64, mut part: Part)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, gyrase.fastx.Bad, TooLong } {
+    // The byte before the piece tells whether a '>' at its very start begins a line.
+    let before = if from == 0 { 0u64 } else { 1 }
+    let whole = before + size
+    let buf = std.bytes.Bytes.with_capacity(whole + 65536)
+    let _ = fill(fd, from - before, whole, mut buf)?
+    let start = if from == 0 { 0u64 } else { next_record(buf, 0) }
+    if start >= buf.len() { return }
+    let at = whole - 1
+    let more = 65536u64
+    let end = buf.len()
+    loop {
+        end = next_record(buf, std.num.min(at, buf.len()))
+        if end < buf.len() { break }
+        at = std.num.max(at, buf.len() - 1)
+        if fill(fd, from - before + buf.len(), more, mut buf)? == 0 { break }
+        more *= 2
+    }
+    let data = buf.view_of()[start..end]
+    let classes = gyrase.align.class_table()
+    let cur = gyrase.fastx.Cursor { at: 0, count: 0, format: .Fasta }
+    let rec = gyrase.fastx.Record.new()
+    while gyrase.fastx.step(data, true, mut cur, mut rec)? == .Got { part.add(rec.id(), rec.seq, classes)? }
+}
+
+/// The first '>' that begins a line after `from`, or the end.
+fn next_record(data: [u8], from: u64) -> u64 {
+    let line = std.bytes.find(data, from, data.len(), b"\n>")
+    if line < data.len() { line + 1 } else { line }
+}
+
+/// Appends `len` bytes from offset `at`, fewer only at the end of the file. Returns how many.
+fn fill(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let got = 0u64
+    while got < len {
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// Puts the entries in the order a search wants them: longest first, equal lengths in file order. Call it once,
+/// after the last `add`.
+pub fn Library.arrange(mut l: Library) {
+    let all = Vec.with_capacity<Candidate>(l.entries.len())
+    for i in 0..l.entries.len() { all.push(Candidate { entry: i, letters: l.entries[i].letters, most: l.entries[i].most }) }
+    l.order = longest_first(all)
+}
+
+/// Longest first, equal lengths in the order they came.
+fn longest_first(list: [Candidate]) -> Vec<Candidate> {
+    // One bucket for each length, and one for the few that are longer than any usual protein.
+    let last = BUCKETS - 1
+    let start: Vec<u64> = Vec.filled(BUCKETS + 1, 0)
+    for c in list { start[last - std.num.min(c.letters, last) + 1] += 1 }
+    let long = start[1]
+    for b in 0..BUCKETS { start[b + 1] = start[b] + start[b + 1] }
+    let order: Vec<Candidate> = Vec.filled(list.len(), Candidate { entry: 0, letters: 0, most: 0 })
+    for c in list {
+        let b = last - std.num.min(c.letters, last)
+        order[start[b]] = c
+        start[b] += 1
+    }
+    let first = order.slice(0, long)
+    first.sort_by { a, b => if a.letters == b.letters { a.entry.cmp(b.entry) } else { b.letters.cmp(a.letters) } }
+    for i in 0..long { order[i] = first[i] }
+    order
+}
+
+/// What a prepared library begins with.
+const MAGIC: [u8; 8] = b"GYRASE01"
+
+/// The file is not a library this version can read, and why.
+@derive(Eq, Show)
+struct Damaged { why: str }
+
+/// Writes a prepared library: the same entries, ready to search, so that opening it takes milliseconds.
+///
+/// After the magic come the number of parts, of entries and of letters, and for each part where it lies, its
+/// entries, and the bytes of its names and residues. A part holds 12 bytes for each entry (end of its name,
+/// letters, highest score), the names, and the residues as rows of BLOSUM62 padded to whole words. All numbers
+/// are little-endian.
+pub fn Library.write_index(l: Library, path: str) needs { std.sys.Fs } fails { std.sys.IoError, TooLong } {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(MAGIC)
+    head.push_u64_le(l.parts.len())
+    head.push_u64_le(l.entries.len())
+    head.push_u64_le(l.letters)
+    let at = 32 + l.parts.len() * 32
+    for p in l.parts {
+        if p.ids.len() > 4294967295 { fail TooLong { letters: p.ids.len() } }
+        for v in [at, p.entries.len(), p.ids.len(), p.codes.len()] { head.push_u64_le(v) }
+        at += p.entries.len() * 12 + p.ids.len() + p.codes.len()
+    }
+    // Whoever reads the old file meanwhile keeps it, and a run that is cut short leaves it alone.
+    let f = std.sys.AtomicFile.create(path, 420)?   // 0o644
+    try {
+        f.write_all(head)?
+        for p in l.parts {
+            let table = std.bytes.Bytes.with_capacity(p.entries.len() * 12)
+            for e in p.entries {
+                table.push_u32_le(e.id_end.to_u32())
+                table.push_u32_le(e.letters.to_u32())
+                table.push_u32_le(e.most.to_u32())
+            }
+            f.write_all(table)?
+            f.write_all(p.ids)?
+            f.write_all(p.codes)?
+        }
+    } catch { e => { f.abort(); fail e } }
+    f.commit()?
+}
+
+/// Reads a prepared library. None when the file is something else.
+pub fn load_index(path: str, threads: u64) -> Option<Library>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    if path == "-" || path.starts_with("/dev/") { return .None }
+    let about = std.sys.Fs.stat(path)?
+    if about.kind != .File || about.len < 32 { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = fill(fd, 0, 32, mut head)?
+    if head.len() < 32 || head.view_of()[0..8] != MAGIC { return .None }
+    let broken = gyrase.stream.Broken { path: path.clone(), why: "damaged, or cut short: make it again with `gyrase index`" }
+    let count = std.bytes.load_u64_le(head.view_of(), 8)
+    let entries = std.bytes.load_u64_le(head.view_of(), 16)
+    let letters = std.bytes.load_u64_le(head.view_of(), 24)
+    if count > about.len / 32 { fail broken }
+    let table = std.bytes.Bytes.new()
+    if fill(fd, 32, count * 32, mut table)? != count * 32 { fail broken }
+    let next = std.sync.Atomic.new(0u64)
+    let read = std.tasks.par_map_dynamic(crew(threads, count), 1) { _ =>
+        let mine: Vec<Part> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            let place: [u64; 4] = [0; 4]
+            for k in 0..4u64 { place[k] = std.bytes.load_u64_le(table.view_of(), i * 32 + k * 8) }
+            try { mine.push(read_part(fd, i, place, about.len)?) } catch { Damaged { .. } => break, std.sys.IoError { .. } => break }
+        }
+        mine
+    }
+    let parts = Vec.with_capacity<Part>(count)
+    for mine in mut read { parts.append_move(std.mem.replace(mut mine, [])) }
+    if parts.len() != count { fail broken }
+    let l = joined(parts)
+    if l.entries.len() != entries || l.letters != letters { fail broken }
+    .Some(l)
+}
+
+fn read_part(fd: std.os.Fd, index: u64, place: [u64; 4], size: u64) -> Part
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Damaged } {
+    let at = place[0]
+    let entries = place[1]
+    let ids = place[2]
+    let codes = place[3]
+    // Each bound on its own first, so that the sum cannot overflow.
+    if at > size || entries > size / 12 || ids > size || codes > size || at + entries * 12 + ids + codes > size {
+        fail Damaged { why: "lies outside the file" }
+    }
+    let part = Part { index, entries: Vec.with_capacity(entries), ids: std.bytes.Bytes.with_capacity(ids), codes: [] }
+    let table = std.bytes.Bytes.with_capacity(entries * 12)
+    let residues = std.bytes.Bytes.with_capacity(codes)
+    if fill(fd, at, entries * 12, mut table)? != entries * 12
+        || fill(fd, at + entries * 12, ids, mut part.ids)? != ids
+        || fill(fd, at + entries * 12 + ids, codes, mut residues)? != codes { fail Damaged { why: "cut short" } }
+    part.codes = residues.into_vec()
+    let id = 0u64
+    let from = 0u64
+    for i in 0..entries {
+        let id_end = std.bytes.load_u32_le(table.view_of(), i * 12).to_u64()
+        let letters = std.bytes.load_u32_le(table.view_of(), i * 12 + 4).to_u64()
+        let most = std.bytes.load_u32_le(table.view_of(), i * 12 + 8)
+        if id_end < id || id_end > ids || letters > MAX_LETTERS || from + letters > codes || most > 2147483647 { fail Damaged { why: "an entry makes no sense" } }
+        part.entries.push(Entry { part: index, id, id_end, at: from, letters, most: most.to_i32() })
+        id = id_end
+        from += (letters + 3) / 4 * 4
+    }
+    if id != ids || from != codes || highest(part.codes) > PAD { fail Damaged { why: "the residues make no sense" } }
+    part
+}
+
+fn highest(codes: [u8]) -> u8 {
+    let top = std.simd.u8x16.splat(0)
+    let at = 0u64
+    while at < codes.len() {
+        top = std.simd.u8x16.max(top, if at + 16 <= codes.len() { std.simd.u8x16.load(codes, at) } else { std.simd.u8x16.load_tail(codes, at, 0) })
+        at += 16
+    }
+    let most: u8 = 0
+    for v in std.simd.u8x16.to_array(top) { most = std.num.max(most, v) }
+    most
+}
+
+/// One library of parts that were read in any order.
+fn joined(move parts: Vec<Part>) -> Library {
+    parts.sort_by { a, b => a.index.cmp(b.index) }
+    let l = Library.new()
+    let count = 0u64
+    for p in parts { count += p.entries.len() }
+    l.entries = Vec.with_capacity(count)
+    for p in parts { for e in p.entries { l.entries.push(e); l.letters += e.letters } }
+    l.parts = parts
+    l
+}

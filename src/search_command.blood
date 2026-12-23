@@ -23,8 +23,30 @@ pub struct Args {
     verbose: bool,
     @cli.Command(positional: true, help: "Protein FASTA; every sequence is a query")
     query: str,
-    @cli.Command(positional: true, help: "Protein FASTA to search")
+    @cli.Command(positional: true, help: "Protein FASTA to search, or what `gyrase index` made of it")
     library: str,
+}
+
+@derive(cli.Command)
+pub struct IndexArgs {
+    @cli.Command(short: "t", help: "Processor threads, 0 for one per core", default: "0")
+    threads: u64,
+    @cli.Command(positional: true, help: "Protein FASTA")
+    library: str,
+    @cli.Command(positional: true, help: "File to write")
+    to: str,
+}
+
+/// Writes a prepared library.
+pub fn index(a: IndexArgs, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    let l = gyrase.search.load(a.library, gyrase.command.threads(a.threads))?
+    try { l.write_index(a.to)? } catch {
+        gyrase.search.TooLong { .. } => fail gyrase.command.Refused { why: "the names in ${a.library} are too long to index" },
+        _ => ?
+    }
+    out.push_str("${a.to}: ${l.len()} sequences, ${l.letters} letters\n")
 }
 
 @derive(Copy, Eq)
@@ -44,24 +66,40 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
     defer input.close()
     let queries = gyrase.stream.Reader.new(input, a.query)?
     let q = gyrase.fastx.Record.new()
-    if form == .Scores { out.push_str("$SCORES\n") }
-    if form == .Aligned { out.push_str("$SCORES\tidentity(%)\tcolumns\tq_start\tq_end\tt_start\tt_end\tcigar\n") }
-    let clock = std.time.Timer.start()
-    let library = gyrase.search.load(a.library, threads)?
-    library.arrange()
-    if a.verbose { std.sys.Stdio.eprintln("read ${library.len()} sequences, ${library.letters} letters, in ${seconds(clock)} s") }
-    let team = gyrase.gpu.Team.new(library, if a.cpu { .Processor } else if a.gpu { .Both } else { .Fastest }, threads)
-    while queries.next(input, mut q)? {
-        clock = std.time.Timer.start()
-        let before = team.cells()
-        let least = if a.evalue > 0.0 { gyrase.statistics.least_score(a.evalue, q.seq.len(), team.library.longest(), team.library.letters) } else { 0 }
-        let hits = team.search(q.seq, a.top, least)?
-        if a.verbose {
-            let all = q.seq.len() * team.library.letters
-            std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")
+    let more = queries.next(input, mut q)?
+    // Opening the graphics processor takes as long as a small search, so begin at once when it will be needed.
+    let opening = gyrase.gpu.Opening.new(!a.cpu && (a.gpu || q.seq.len() * size(a.library)? > EARLY))
+    scope {
+        let opener = fork { opening.run() }
+        defer std.tasks.Task.join_ok(move opener)
+        if form == .Scores { out.push_str("$SCORES\n") }
+        if form == .Aligned { out.push_str("$SCORES\tidentity(%)\tcolumns\tq_start\tq_end\tt_start\tt_end\tcigar\n") }
+        let clock = std.time.Timer.start()
+        let library = gyrase.search.load(a.library, threads)?
+        library.arrange()
+        if a.verbose { std.sys.Stdio.eprintln("read ${library.len()} sequences, ${library.letters} letters, in ${seconds(clock)} s") }
+        let team = gyrase.gpu.Team.new(library, if a.cpu { .Processor } else if a.gpu { .Both } else { .Fastest }, threads)
+        while more {
+            clock = std.time.Timer.start()
+            let before = team.cells()
+            let least = if a.evalue > 0.0 { gyrase.statistics.least_score(a.evalue, q.seq.len(), team.library.longest(), team.library.letters) } else { 0 }
+            let hits = team.search_while(q.seq, a.top, least, opening)?
+            if a.verbose {
+                let all = q.seq.len() * team.library.letters
+                std.sys.Stdio.eprintln("searched with ${q.seq.len()} letters in ${seconds(clock)} s, ${gyrase.command.percent(team.cells() - before, all)}% of $all cells needed")
+            }
+            if !report(q, team.library, hits, form, a.evalue, threads, mut out)? { break }
+            more = queries.next(input, mut q)?
         }
-        if !report(q, team.library, hits, form, a.evalue, threads, mut out)? { return }
     }
+}
+
+/// Letters of the first query times bytes of the library from which on the graphics processor helps.
+const EARLY: u64 = 100000000000
+
+/// Bytes in a file, 0 for a pipe.
+fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "-" || path.starts_with("/dev/") { 0 } else { std.sys.Fs.stat(path)?.len }
 }
 
 fn seconds(clock: std.time.Timer) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed(clock.elapsed_ns().to_f64() / 1.0e9, 3) }

@@ -1,0 +1,300 @@
+/// Leaving out the targets that cannot be among the best, with proof.
+namespace gyrase.search
+
+/// One query on its way through a library, with proof that nothing it drops could have been a hit.
+///
+/// 1. The entries that share the most short words with the query are scored first. That is a guess, and it
+///    only decides the order. The worst of the best `top` scores among them is the `floor`.
+/// 2. No alignment scores more than the target's residues can earn at best. Entries for which that is below
+///    the floor are dropped.
+/// 3. Every changed residue breaks at most five of the query's words of five and costs something. An alignment
+///    that reaches the floor therefore keeps a certain number of words, and entries that share fewer are dropped.
+/// 4. Some rows of the query are scored against the long entries, and all rows against the first letters of
+///    the short ones ([[Trial]]). A full alignment scores at most what that part gave plus what the rest can
+///    earn at best. Entries for which that is below the floor go too.
+/// 5. What remains is scored in full.
+///
+/// Every dropped entry has at least `top` others above it, so the list is the same as if all had been scored.
+/// Itoh and others (2005) skip targets by upper bounds too.
+pub struct Hunt {
+    rows: Vec<u8>,            // the query as rows of BLOSUM62
+    left: Vec<Candidate>,     // entries still in the running, longest first
+    priv top: u64,
+    priv floor: i32,
+    priv reach: i32,          // what all rows of the query can earn at best
+    priv found: Vec<Hit>,
+}
+
+/// Starts a hunt for the `top` best entries (0 for all) that score at least `least`.
+pub fn Library.hunt(l: Library, query: [u8], top: u64, least: i32, threads: u64) -> Hunt needs { std.tasks.Tasks } {
+    let h = Hunt { rows: gyrase.align.classes(query, l.classes), left: [], top, floor: least, reach: earn(gyrase.align.classes(query, l.classes)), found: [] }
+    if top == 0 || top >= l.len() / 3 || l.len() <= 200 || h.rows.is_empty() {
+        for c in l.order { if c.most >= least { h.left.push(c) } }
+        return h
+    }
+    let shared = l.shared_words(h.rows, threads)
+    let first = l.likely(h.rows, shared, top * 2 + 54)
+    let done = Vec.filled(l.len(), false)
+    for c in first { done[c.entry] = true }
+    h.found = best_first(l.scan(h.rows, in_full(first, h.rows.len()), true, threads), top)
+    h.floor = std.num.max(least, h.found[top - 1].score)
+    let need = words_kept(h.rows, h.reach - h.floor)
+    for c in l.order { if c.most >= h.floor && shared[c.entry].to_u64() >= need && !done[c.entry] { h.left.push(c) } }
+    h
+}
+
+/// What residues can earn at best.
+fn earn(codes: [u8]) -> i32 {
+    let sum = 0i32
+    for c in codes { sum += MOST[(c & 31).to_u64()] }
+    sum
+}
+
+/// About the best score of `rows` by `letters` unrelated residues, passed by one pair in fifty.
+fn chance(rows: u64, letters: u64) -> f64 { std.f64.ln(0.041 * rows.to_f64() * letters.to_f64() * 50.0 + 1.0) / 0.267 }
+
+/// The fewest rows in a row that leave a chance result below the floor, or all of them when that saves nothing.
+fn Hunt.window(h: Hunt, l: Library) -> (u64, u64) {
+    let m = h.rows.len()
+    let mean = l.letters / l.len()
+    let spare = (h.reach - h.floor).to_f64()
+    let best = (0u64, m)
+    let from = 0u64
+    let sum = 0.0
+    for to in 1..=m {
+        sum += MOST[(h.rows[to - 1] & 31).to_u64()].to_f64()
+        while from + 1 < to {
+            let less = sum - MOST[(h.rows[from] & 31).to_u64()].to_f64()
+            if less < spare + chance(to - from, mean) { break }
+            sum = less
+            from += 1
+        }
+        if from > 0 && to - from < best.1 - best.0 { best = (from, to) }
+    }
+    // Whole strips of 16 rows, which is how the graphics processor works.
+    let rows = std.num.min(m, (best.1 - best.0 + 15) / 16 * 16)
+    let start = std.num.min(best.0, m - rows)
+    if (rows + 8 + m / 50) * 20 < m * 17 { (start, start + rows) } else { (0, m) }
+}
+
+/// A round that scores part of each pair. `rest` is what the other part can earn at best, by entry.
+pub struct Trial { round: Round, priv rest: Vec<i32>, priv left: Vec<Candidate> }
+
+/// Stands in [[Trial]] for a pair that is scored in full.
+const NOTHING_LEFT: i32 = -1
+
+struct Cut { letters: u64, rest: i32 }   // letters == 0: not cut
+
+/// The part of each pair to score first, or none when no part would do.
+///
+/// A target that is hardly long enough to reach the floor must line up nearly all of its letters, so its first
+/// few already tell. A long one can afford to lose many letters, but the query's rows are the same for all.
+pub fn Hunt.trial(h: Hunt, l: Library, threads: u64) -> Option<Trial> needs { std.tasks.Tasks } {
+    let m = h.rows.len()
+    if h.floor <= 0 || h.left.is_empty() || m == 0 { return .None }
+    let (from, to) = h.window(l)
+    let chunks = (h.left.len() + GROUP - 1) / GROUP
+    let cuts = std.tasks.par_map_dynamic(numbers(chunks), 1) { g =>
+        let mine = Vec.with_capacity<Cut>(GROUP)
+        for c in h.left[g * GROUP..std.num.min(g * GROUP + GROUP, h.left.len())] { mine.push(l.cut(c, h.floor, m, to - from)) }
+        mine
+    }
+    let short: Vec<Candidate> = []
+    let rest = Vec.filled(l.len(), NOTHING_LEFT)
+    let list = Vec.with_capacity<Target>(h.left.len())
+    let others = h.reach - earn(h.rows[from..to])
+    for i in 0..h.left.len() {
+        let c = h.left[i]
+        let cut = cuts[i / GROUP][i % GROUP]
+        if cut.letters > 0 { short.push(Candidate { entry: c.entry, letters: cut.letters, most: 0 }); rest[c.entry] = cut.rest }
+        else { list.push(Target { entry: c.entry, letters: c.letters }); if to - from < m { rest[c.entry] = others } }
+    }
+    let long = list.len()
+    if short.is_empty() && to - from == m { return .None }
+    for c in longest_first(short) { list.push(Target { entry: c.entry, letters: c.letters }) }
+    let jobs: Vec<Job> = [Job { from, to, first: 0, last: long }, Job { from: 0, to: m, first: long, last: list.len() }]
+    .Some(Trial { round: Round { list, jobs }, rest, left: h.left.clone() })
+}
+
+/// The first letters of a target that decide more cheaply than `window` rows of the query would.
+fn Library.cut(l: Library, c: Candidate, floor: i32, rows: u64, window: u64) -> Cut {
+    let spare = c.most - floor + chance(rows, c.letters).to_i32()
+    let limit = std.num.min(c.letters, c.letters * window / rows) / 16 * 15
+    // Letters earn 5 to 6 on average, so this one would not get there.
+    if spare.to_u64() > limit * 7 { return Cut { letters: 0, rest: 0 } }
+    let codes = l.codes(c.entry)
+    let gone = 0i32
+    let at = 0u64
+    while at < limit {
+        for k in at..std.num.min(at + 4, codes.len()) { gone += MOST[(codes[k] & 31).to_u64()] }
+        at += 4
+        if gone > spare { return Cut { letters: std.num.min(at, c.letters), rest: c.most - gone } }
+    }
+    Cut { letters: 0, rest: 0 }
+}
+
+/// Drops the entries that cannot reach the floor any more, given the scores of the trial.
+pub fn Hunt.sift(mut h: Hunt, move t: Trial, hits: [Hit]) {
+    let keep = Vec.filled(t.rest.len(), false)
+    for hit in hits {
+        let rest = t.rest[hit.entry]
+        if rest == NOTHING_LEFT { if hit.score >= h.floor { h.found.push(hit) } }
+        else if hit.score + rest >= h.floor { keep[hit.entry] = true }
+    }
+    let left: Vec<Candidate> = []
+    for c in h.left { if keep[c.entry] { left.push(c) } }
+    h.left = left
+}
+
+/// The hits, best first, equal scores in file order, given the full scores of all that was left.
+pub fn Hunt.finish(move h: Hunt, hits: [Hit]) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    for hit in h.found { if hit.score >= h.floor { all.push(hit) } }
+    for hit in hits { if hit.score >= h.floor { all.push(hit) } }
+    best_first(all, h.top)
+}
+
+/// Groups of residues that often replace each other, so that distant relatives share words too.
+const KIN: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 1, 9, 10, 11, 12, 13, 14, 15, 8, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+const WORD: u64 = 5
+const WORD_BITS: u64 = 1048575
+/// Entries one thread looks at before it asks for more.
+const GROUP: u64 = 2048
+
+fn numbers(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// The fewest words of the query that an alignment keeps when it earns at most `spare` less than all rows can.
+///
+/// A word is kept when its five rows line up with five letters in a row, each of the same group. A row whose
+/// residue changes to another group, or that is left out, costs at least what the next best residue earns less
+/// and breaks at most five words. A gap in the target costs 12 and breaks at most four, which is never cheaper.
+fn words_kept(rows: [u8], spare: i32) -> u64 {
+    if rows.len() < WORD || spare < 0 { return 0 }
+    let price: [i32; 24] = [0; 24]
+    for a in 0..24u64 {
+        let next = 0i32
+        for b in 0..24u64 { if KIN[b] != KIN[a] { next = std.num.max(next, gyrase.align.BLOSUM62[a * 24 + b]) } }
+        price[a] = std.num.max(0, MOST[a] - next)
+    }
+    let count: [u64; 16] = [0; 16]
+    for r in rows { count[price[r.to_u64()].to_u64()] += 1 }
+    let money = spare.to_u64()
+    let changed = count[0]
+    for p in 1..16u64 {
+        let some = std.num.min(count[p], money / p)
+        changed += some
+        money -= some * p
+    }
+    let words = rows.len() + 1 - WORD
+    words - std.num.min(words, changed * WORD)
+}
+
+/// The groups of sixteen residues from `at` as sixteen half bytes, the first one lowest.
+@inline
+fn half_bytes(codes: [u8], at: u64, low: simd<u8, 16>, high: simd<u8, 16>, low16: simd<u8, 16>, high16: simd<u8, 16>,
+              even: simd<u8, 16>, odd: simd<u8, 16>) -> simd<u8, 16> {
+    let v = if at + 16 <= codes.len() { std.simd.u8x16.load(codes, at) } else { std.simd.u8x16.load_tail(codes, at, PAD) }
+    let a = std.simd.u8x16.swizzle(v, even)
+    let b = std.simd.u8x16.swizzle(v, odd)
+    let less = std.simd.u8x16.splat(16)
+    std.simd.u8x16.swizzle(low, a) | std.simd.u8x16.swizzle(high, std.simd.u8x16.wrapping_sub(a, less))
+        | std.simd.u8x16.swizzle(low16, b) | std.simd.u8x16.swizzle(high16, std.simd.u8x16.wrapping_sub(b, less))
+}
+
+/// How many places of each entry begin a word of five residues, by group, that the query has too. It may count
+/// a few more at the end of an entry, never fewer.
+fn Library.shared_words(l: Library, query: [u8], threads: u64) -> Vec<u16> needs { std.tasks.Tasks } {
+    let words: Vec<u64> = Vec.filled(16384, 0)
+    if query.len() >= WORD {
+        for j in 0..=query.len() - WORD {
+            let code = 0u64
+            for k in 0..WORD { code |= KIN[(query[j + k] & 31).to_u64()].to_u64() << (4 * k).to_u32() }
+            words[code >> 6] |= 1u64 << (code & 63).to_u32()
+        }
+    }
+    let plain: [u8; 32] = KIN
+    let raised: [u8; 32] = [0; 32]
+    for i in 0..32u64 { raised[i] = plain[i] * 16 }
+    let low = std.simd.u8x16.load(plain, 0)
+    let high = std.simd.u8x16.load(plain, 16)
+    let low16 = std.simd.u8x16.load(raised, 0)
+    let high16 = std.simd.u8x16.load(raised, 16)
+    let evens: [u8; 16] = [255; 16]
+    let odds: [u8; 16] = [255; 16]
+    for i in 0..8u64 { evens[i] = (2 * i).to_u8(); odds[i] = (2 * i + 1).to_u8() }
+    let even = std.simd.u8x16.load(evens, 0)
+    let odd = std.simd.u8x16.load(odds, 0)
+    let shared = std.tasks.par_map_dynamic(numbers((l.len() + GROUP - 1) / GROUP), 1) { g =>
+        let mine = Vec.with_capacity<u16>(GROUP)
+        let halves: Vec<u8> = []
+        for i in g * GROUP..std.num.min(g * GROUP + GROUP, l.len()) {
+            let codes = l.codes(i)
+            let blocks = (codes.len() + 15) / 16
+            halves.resize_u8(blocks * 8 + 24, 0)
+            for b in 0..blocks { std.simd.u8x16.store(half_bytes(codes, b * 16, low, high, low16, high16, even, odd), mut halves, b * 8) }
+            // `store` writes sixteen bytes, of which the upper eight are zero until the next one lands on them.
+            let n = 0u64
+            for b in 0..(codes.len() + 7) / 8 {
+                let x = std.bytes.load_u64_le(halves, b * 4)
+                for k in 0..8u32 {
+                    let c = (x >> (4 * k)) & WORD_BITS
+                    n += (words[c >> 6] >> (c & 63).to_u32()) & 1
+                }
+            }
+            mine.push(std.num.min(n, 65535).to_u16())
+        }
+        mine
+    }
+    let out = Vec.with_capacity<u16>(l.len())
+    for mine in shared { out.append_copy(mine) }
+    out
+}
+
+/// How many words an entry shares with a query of `rows` rows, less what a long one shares by chance.
+fn rank(c: Candidate, shared: [u16], rows: u64) -> u64 {
+    let n = shared[c.entry].to_u64()
+    std.num.min(n - std.num.min(n, c.letters * rows >> 17), 1023)
+}
+
+/// The `want` entries that share the most words with the query, longest first. It is only a guess at the best.
+fn Library.likely(l: Library, query: [u8], shared: [u16], want: u64) -> Vec<Candidate> {
+    let count: [u64; 1024] = [0; 1024]
+    for c in l.order { count[rank(c, shared, query.len())] += 1 }
+    let level = 1023u64
+    let above = 0u64
+    while level > 0 && above + count[level] < want { above += count[level]; level -= 1 }
+    let room = want - above
+    let chosen = Vec.with_capacity<Candidate>(want)
+    for c in l.order {
+        let n = rank(c, shared, query.len())
+        if n > level { chosen.push(c) } else if n == level && room > 0 { chosen.push(c); room -= 1 }
+    }
+    chosen
+}
+
+/// The `top` best hits (0 for all), best first, equal scores in file order.
+pub fn best_first(move hits: Vec<Hit>, top: u64) -> Vec<Hit> {
+    let best = best_of(hits, top)
+    best.sort_by { a, b => if a.score == b.score { a.entry.cmp(b.entry) } else { b.score.cmp(a.score) } }
+    if top > 0 && best.len() > top { best.truncate(top) }
+    best
+}
+
+/// Drops hits that cannot be among the `top` best, so that only a few need sorting.
+fn best_of(move hits: Vec<Hit>, top: u64) -> Vec<Hit> {
+    if top == 0 || hits.len() <= top { return hits }
+    let count: [u64; 1024] = [0; 1024]
+    for hit in hits { count[std.num.min(hit.score, 1023).to_u64()] += 1 }
+    let floor = 1023u64
+    let seen = count[floor]
+    while seen < top { floor -= 1; seen += count[floor] }
+    let kept = Vec.with_capacity<Hit>(seen)
+    for hit in hits { if hit.score.to_u64() >= floor { kept.push(hit) } }
+    kept
+}

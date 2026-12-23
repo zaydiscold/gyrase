@@ -353,50 +353,58 @@ fn Work.finish(mut w: Work) needs { Metal } fails { Unusable } {
     }
 }
 
-/// Scores entries off the front of the list for as long as the processor has not reached them from the back.
-/// Each bite is at most a sixth of what is left, so that neither side waits long for the other at the end.
-fn Gpu.front(mut g: Gpu, l: gyrase.search.Library, rows: [u8], list: [u64], between: gyrase.search.Between) -> Vec<gyrase.search.Hit>
+/// Scores targets of `job` off the front of the round for as long as the processor has not reached them from the
+/// back. Each bite is at most a sixth of what is left, so that neither side waits long for the other at the end.
+/// Targets that score too high for this go to `over`.
+fn Gpu.front(mut g: Gpu, l: gyrase.search.Library, rows: [u8], list: [gyrase.search.Target], job: gyrase.search.Job,
+             between: gyrase.search.Between, mut over: Vec<gyrase.search.Target>) -> Vec<gyrase.search.Hit>
     needs { Metal }
     fails { Unusable } {
     if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
     let pool = Metal.pool_push()
     defer Metal.pool_pop(pool)
-    let (start, _) = between.left()
-    let before = Vec.with_capacity<u64>(list.len() + 1)
+    let (start, stop) = between.left()
+    if start >= std.num.min(stop, job.last) { return [] }
+    let before = Vec.with_capacity<u64>(job.last - start + 1)   // words before each target, from `start` on
     let words = 0u64
-    for i in list { before.push(words); words += (l.letters_of(i) + 3) / 4 }
+    for t in list[start..job.last] { before.push(words); words += (t.letters + 3) / 4 }
     before.push(words)
     let store = match std.mem.replace(mut g.store, .None) { .Some(s) => s, .None => g.open_store(l)? }
     let table = g.upload(score_table(rows))?
-    let targets = g.buffer(list.len() * 12)?
-    let best = g.buffer(list.len() * 2)?
+    let targets = g.buffer((job.last - start) * 12)?
+    let best = g.buffer((job.last - start) * 2)?
     let b = Bound { letters: store.letters, targets, table, edge: store.edge, best }
     let seconds = 64.0 * ((rows.len() + 15) / 16).to_f64() / RATE   // a word of letters against all rows
     let w = Work.new(std.num.min(COMMAND, std.num.max(SMALLEST, words.to_f64() * seconds / 16.0)))
     let least = (SMALLEST / seconds).to_u64()
     let taken = start
     loop {
-        let (first, end) = between.left()
+        let (first, stop) = between.left()
+        let end = std.num.min(stop, job.last)
         if first >= end { break }
-        let bite = std.num.min(TILE_WORDS, std.num.max(least, (before[end] - before[first]) / 6))
+        let bite = std.num.min(TILE_WORDS, std.num.max(least, (before[end - start] - before[first - start]) / 6))
         let last = first + 1
-        while last < end && before[last + 1] - before[first] <= bite { last += 1 }
+        while last < end && before[last + 1 - start] - before[first - start] <= bite { last += 1 }
         if !between.take_until(last) { continue }
         taken = last
         let places = Vec.with_capacity<u32>((last - first) * 3)
         for i in first..last {
-            places.push(store.place(l, list[i]))
-            places.push((before[i + 1] - before[i]).to_u32())
-            places.push((before[i] - before[first]).to_u32())
+            places.push(store.place(l, list[i].entry))
+            places.push((before[i + 1 - start] - before[i - start]).to_u32())
+            places.push((before[i - start] - before[first - start]).to_u32())
         }
-        let _ = Metal.copy_in_u32(targets.at + first * 12, places, places.len() * 4)
-        w.add(mut g, rows.len(), Tile { first, last, words: before[last] - before[first], longest: before[first + 1] - before[first] }, b)?
+        let _ = Metal.copy_in_u32(targets.at + (first - start) * 12, places, places.len() * 4)
+        w.add(mut g, rows.len(), Tile { first: first - start, last: last - start, words: before[last - start] - before[first - start], longest: before[first + 1 - start] - before[first - start] }, b)?
     }
     w.finish()?
-    let raw = Vec.filled((list.len() + 1) / 2, 0u32)
-    let _ = Metal.copy_out_u32(mut raw, best.at, list.len() * 2)
+    let half = (taken - start + 1) / 2
+    let raw = Vec.filled(half, 0u32)
+    let _ = Metal.copy_out_u32(mut raw, best.at, half * 4)
     let hits = Vec.with_capacity<gyrase.search.Hit>(taken - start)
-    for i in start..taken { hits.push(gyrase.search.Hit { entry: list[i], score: half_value((raw[i / 2] >> (16 * (i % 2)).to_u32()) & 65535) }) }
+    for i in 0..taken - start {
+        let score = half_value((raw[i / 2] >> (16 * (i % 2)).to_u32()) & 65535)
+        if score >= HALF_LIMIT { over.push(list[start + i]) } else { hits.push(gyrase.search.Hit { entry: list[start + i].entry, score }) }
+    }
     table.free()
     targets.free()
     best.free()
@@ -434,50 +442,112 @@ pub fn Team.new(move library: gyrase.search.Library, mode: Use, threads: u64, li
 /// Cells worked out so far.
 pub fn Team.cells(t: Team) -> u64 { t.crew.cells }
 
-/// The score of every entry of `list`, which runs from the longest to the shortest, in no particular order.
-fn Crew.scan(mut t: Crew, l: gyrase.search.Library, rows: [u8], list: [u64]) -> Vec<gyrase.search.Hit>
+/// A graphics processor that another thread opens, so that nobody has to wait for it.
+pub struct Opening { wanted: bool, priv done: std.sync.Latch, priv handles: [std.sync.Atomic<u64>; 4] }
+
+/// `wanted` tells whether anybody is going to call [[run]].
+pub fn Opening.new(wanted: bool) -> Opening {
+    Opening { wanted, done: std.sync.Latch.new(1), handles: [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)] }
+}
+
+/// Opens it, if it is wanted. Failing is no error yet: whoever needs it opens it again and learns why.
+pub fn Opening.run(o: Opening) needs { Metal } {
+    if !o.wanted { return }
+    if std.os.target() is .MacOs {
+        try {
+            let g = open(0)?
+            o.handles[0].store(g.device.raw, .Release)
+            o.handles[1].store(g.queue.raw, .Release)
+            o.handles[2].store(g.library.raw, .Release)
+            o.handles[3].store(g.pipelines[0].state.raw, .Release)
+        } catch { Unusable { .. } => () }
+    }
+    o.done.count_down()
+}
+
+/// Hands it over once it is open. None when that failed, when it was taken before, and when nothing of the round
+/// is left to do by then.
+fn Opening.take(o: Opening, between: gyrase.search.Between) -> Option<Gpu> {
+    while !o.done.wait_timeout(std.time.millis(1)) {
+        let (first, end) = between.left()
+        if first == end { return .None }
+    }
+    let state = o.handles[3].swap(0, .AcqRel)
+    if state == 0 { return .None }
+    .Some(Gpu {
+        links: 0, device: Obj { raw: o.handles[0].load(.Acquire) }, queue: Obj { raw: o.handles[1].load(.Acquire) },
+        library: Obj { raw: o.handles[2].load(.Acquire) }, pipelines: [Pipeline { links: 32, state: Obj { raw: state } }], store: .None,
+    })
+}
+
+/// The score of every target of a round, in no particular order.
+fn Crew.scan(mut t: Crew, l: gyrase.search.Library, rows: [u8], r: gyrase.search.Round, opening: Opening) -> Vec<gyrase.search.Hit>
     needs { Metal, std.tasks.Tasks }
     fails { Unusable } {
-    let letters = 0u64
-    for i in list { letters += l.letters_of(i) }
-    t.cells += letters * rows.len()
-    let ready = t.mode == .Both || t.mode == .Fastest && (t.gpu is .Some(_) || t.cells > WORTH)
-    if !ready || letters == 0 || rows.is_empty() { return l.scan(rows, list, t.threads) }
+    let cells = 0u64
+    let odd = false
+    for j in r.jobs { for x in r.list[j.first..j.last] {
+        cells += x.letters * (j.to - j.from)
+        if x.letters == 0 || x.letters > GPU_LONGEST { odd = true }
+    } }
+    t.cells += cells
+    let ready = t.mode == .Both || t.mode == .Fastest && (t.gpu is .Some(_) || opening.wanted || t.cells > WORTH)
+    if !ready || cells == 0 { return l.scan(rows, r, false, t.threads) }
     if !(std.os.target() is .MacOs) {
         if t.mode == .Both { fail Unusable { why: NOT_HERE } }
-        return l.scan(rows, list, t.threads)
+        return l.scan(rows, r, false, t.threads)
     }
-    let first = 0u64
-    while l.letters_of(list[first]) > GPU_LONGEST { first += 1; if first == list.len() { return l.scan(rows, list, t.threads) } }
-    let end = list.len()
-    while l.letters_of(list[end - 1]) == 0 { end -= 1 }
-    let between = gyrase.search.Between.new(first, end)
+    if odd {
+        // Empty targets, and those too long for the graphics processor.
+        let (usual, others) = r.split(GPU_LONGEST)
+        let hits: Vec<gyrase.search.Hit> = l.scan(rows, others, false, t.threads)
+        hits.append_copy(t.share(l, rows, usual, opening)?)
+        return hits
+    }
+    t.share(l, rows, r, opening)?
+}
+
+/// Both processors at once.
+fn Crew.share(mut t: Crew, l: gyrase.search.Library, rows: [u8], r: gyrase.search.Round, opening: Opening) -> Vec<gyrase.search.Hit>
+    needs { Metal, std.tasks.Tasks }
+    fails { Unusable } {
+    if !(std.os.target() is .MacOs) { fail Unusable { why: NOT_HERE } }
+    let between = gyrase.search.Between.new(0, r.list.len())
     let hits: Vec<gyrase.search.Hit> = []
+    let over: Vec<gyrase.search.Target> = []
+    let cuts: Vec<u64> = []   // where the targets of each job begin in `over`
     let stopped: Option<Unusable> = .None
     // A forced chain length is there to test the graphics processor, so it gets no help then.
     let helpers = if t.links == 0 { t.threads } else { 0 }
     // Metal's objects stay on this thread, so the processor's part is the one that moves to another.
     scope {
-        let rest = fork { l.share(rows, list, between, false, helpers) }
+        let rest = fork { l.share(rows, r, between, false, false, helpers) }
         try {
-            let g = match std.mem.replace(mut t.gpu, .None) { .Some(g) => g, .None => open(t.links)? }
-            hits = g.front(l, rows, list, between)?
-            t.gpu = .Some(g)
+            if t.gpu is .None && opening.wanted { t.gpu = opening.take(between) }
+            let (first, end) = between.left()
+            if t.gpu is .None && first < end { t.gpu = .Some(open(t.links)?) }
+            if std.mem.replace(mut t.gpu, .None) is .Some(g) {
+                for j in r.jobs {
+                    cuts.push(over.len())
+                    hits.append_copy(g.front(l, rows[j.from..j.to], r.list, j, between, mut over)?)
+                }
+                t.gpu = .Some(g)
+            }
         } catch { e => stopped = .Some(e) }
         hits.append_copy(std.tasks.Task.join_ok(move rest))
     }
     if stopped is .Some(e) {
         // Nothing is lost when it never opened: the processor has done it all.
-        if t.mode == .Both || hits.len() != end - first { fail e }
+        if t.mode == .Both || hits.len() != r.list.len() { fail e }
         t.mode = .Processor
+        return hits
     }
-    let again: Vec<u64> = list[0..first].to_vec()
-    let kept = Vec.with_capacity<gyrase.search.Hit>(list.len())
-    for hit in hits { if hit.score >= HALF_LIMIT { again.push(hit.entry) } else { kept.push(hit) } }
-    for i in list[end..list.len()] { kept.push(gyrase.search.Hit { entry: i, score: 0 }) }
-    again.sort_by { a, b => l.letters_of(b).cmp(l.letters_of(a)) }
-    kept.append_copy(l.scan(rows, again, t.threads))
-    kept
+    if over.is_empty() { return hits }
+    cuts.push(over.len())
+    let again = gyrase.search.Round { list: over, jobs: [] }
+    for k in 0..r.jobs.len() { again.jobs.push(gyrase.search.Job { from: r.jobs[k].from, to: r.jobs[k].to, first: cuts[k], last: cuts[k + 1] }) }
+    hits.append_copy(l.scan(rows, again, true, t.threads))
+    hits
 }
 
 /// The `top` best entries for `query` (0 for all) that score at least `least`, best first, equal scores in file
@@ -485,11 +555,18 @@ fn Crew.scan(mut t: Crew, l: gyrase.search.Library, rows: [u8], list: [u64]) -> 
 pub fn Team.search(mut t: Team, query: [u8], top: u64, least: i32) -> Vec<gyrase.search.Hit>
     needs { Metal, std.tasks.Tasks }
     fails { Unusable } {
+    t.search_while(query, top, least, Opening.new(false))?
+}
+
+/// [[Team.search]] with a graphics processor that another thread may be opening.
+pub fn Team.search_while(mut t: Team, query: [u8], top: u64, least: i32, opening: Opening) -> Vec<gyrase.search.Hit>
+    needs { Metal, std.tasks.Tasks }
+    fails { Unusable } {
     let h = t.library.hunt(query, top, least, t.crew.threads)
-    if h.window(t.library) is .Some((from, to)) {
-        let part = t.crew.scan(t.library, h.rows[from..to], h.left)?
-        h.sift(t.library, from, to, part)
+    if h.trial(t.library, t.crew.threads) is .Some(trial) {
+        let part = t.crew.scan(t.library, h.rows, trial.round, opening)?
+        h.sift(move trial, part)
     }
-    let hits = t.crew.scan(t.library, h.rows, h.left)?
+    let hits = t.crew.scan(t.library, h.rows, gyrase.search.in_full(h.left, h.rows.len()), opening)?
     h.finish(hits)
 }

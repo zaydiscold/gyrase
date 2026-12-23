@@ -84,6 +84,8 @@ pub enum Command {
     Align { args: AlignArgs },
     @cli.Command(help: "Find the most similar proteins in a library, exactly")
     Search { args: gyrase.search_command.Args },
+    @cli.Command(help: "Prepare a library, so that `search` opens it in milliseconds")
+    Index { args: gyrase.search_command.IndexArgs },
     @cli.Command(help: "Align every sequence of a file with every other")
     AllPairs { args: gyrase.pairs.Args },
     @cli.Command(help: "Mass, pI, charge, hydropathy and absorbance of proteins")
@@ -106,6 +108,7 @@ fn run(c: Command, mut out: std.bytes.Bytes)
         .Kmers { args: a } => kmers(a, mut out)?,
         .Align { args: a } => align(a, mut out)?,
         .Search { args: a } => gyrase.search_command.run(a, mut out)?,
+        .Index { args: a } => gyrase.search_command.index(a, mut out)?,
         .AllPairs { args: a } => gyrase.pairs.run(a, mut out)?,
         .Protein { args: a } => protein(a, mut out)?,
         .Antibody { args: a } => gyrase.antibody.run(a, mut out)?,
