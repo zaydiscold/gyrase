@@ -35,3 +35,26 @@ jobs:
       - run: python tools/crosscheck.py bin/gyrase "$RUNNER_TEMP/tools/seqkit"
       - run: python tools/rivals.py bin/gyrase
       - run: python tools/fuzz.py bin/gyrase 400
+
+  # The download has to start on the oldest Linux that people still work on.
+  old-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: ubuntu-24.04, platform: linux-x86_64, target: x86_64-unknown-linux-musl }
+          - { on: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: tools/install_blood.sh ${{ matrix.platform }} "$RUNNER_TEMP/tools"
+      - run: sudo apt-get install -y musl-dev
+      - run: blood build gyrase.main --release --target ${{ matrix.target }} -o bin/gyrase
+      - run: tools/package.sh bin/gyrase ${{ matrix.platform }}
+      - name: Start it on CentOS 7, from 2014
+        run: |
+          docker run --rm -v "$PWD/dist:/download:ro" centos:7 sh -ec '
+            tar xzf /download/gyrase-${{ matrix.platform }}.tar.gz && cd gyrase && ldd --version | head -1
+            ./gyrase index examples/globins.fa globins.gyr
+            ./gyrase search --view -n 1 examples/hba_human.fa globins.gyr | tee /dev/stderr | grep -q "61 of 145"'
