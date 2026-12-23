@@ -1,0 +1,24 @@
+# Apart from `check`, because GitHub often has no Mac free, and a check that never started is not one that failed.
+name: check on a Mac
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: tools/install_blood.sh macos-arm64 "$RUNNER_TEMP/tools"
+      - run: |
+          curl -fsSL https://github.com/shenwei356/seqkit/releases/download/v2.14.0/seqkit_darwin_arm64.tar.gz | tar -xz -C "$RUNNER_TEMP/tools"
+          python -m pip install -q -r tools/requirements.txt
+      # A virtual graphics processor compiles every kernel from nothing, which takes longer than the usual 30 seconds.
+      - run: blood test --timeout=300
+      - run: blood build gyrase.main --release -o bin/gyrase
+      - run: python tools/crosscheck.py bin/gyrase "$RUNNER_TEMP/tools/seqkit"

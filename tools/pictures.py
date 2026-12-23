@@ -23,7 +23,11 @@ def save(name, theme, width, height, body):
 def seconds(x): return f"{x:.2f} s" if x < 10 else f"{x:,.0f} s"
 
 
-def times(x): return f"{x:,.0f}x" if x >= 9.5 else f"{x:.1f}x".replace(".0x", "x")
+def times(x):
+    """Two digits, which is as much as a race can tell."""
+    if x < 9.5: return f"{x:.1f}x".replace(".0x", "x")
+    unit = 10 ** (math.floor(math.log10(x)) - 1)
+    return f"{round(x / unit) * unit:,}x"
 
 
 def bars(name, title, rows, show=seconds, word="as long"):
@@ -91,7 +95,9 @@ def drop(size, x=0, y=0):
 
 gyrase = os.path.abspath(sys.argv[1])
 with open(f"{HERE}/docs/images/logo.svg", "w") as f: f.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">{drop(100)}</svg>\n')
-bars("search", "Searching 576,073 proteins", [("gyrase", .03), ("SWIPE", .15), ("BLAST", .18), ("Parasail", 1.84), ("ssearch36", 2.64)])
-bars("clean", "Cleaning an alignment of 4,000 sequences", [("gyrase", .02), ("pytrimal", 12.1), ("trimAl", 193)])
+bars("search", "Searching 576,073 proteins for hemoglobin", [("gyrase", .029), ("SWIPE", .151), ("BLAST", .179)])
+bars("long", "The same for a protein nine times as long, EGFR", [("gyrase", .108), ("BLAST", .611), ("SWIPE", 1.153)])
+bars("work", "Processor time for the same search, EGFR", [("gyrase", 1.00), ("BLAST", 5.16), ("SWIPE", 14.42)], word="as much")
+bars("clean", "Finding the misfits among 4,000 aligned sequences", [("gyrase", .019), ("pytrimal", 12.1), ("trimAl", 193)])
 command = "search --view -n 1 examples/hba_human.fa examples/globins.fa"
 terminal("terminal", "gyrase " + command, subprocess.run([gyrase, *command.split()], cwd=HERE, check=True, capture_output=True, text=True).stdout)

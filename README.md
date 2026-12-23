@@ -29,7 +29,7 @@
 
 You found a protein and have no idea what it does. So you look for known ones that resemble it, because relatives tend to do the same job. Biologists have asked BLAST that question since 1990. BLAST is quick because it skips most of the comparisons, and that means it can miss a distant relative.
 
-gyrase never skips one that belongs on your list, and still answers in a sixth of the time. Before it compares a protein in full, it works out the highest score that protein could possibly reach. If your list is already full of better ones, the protein is out, and nothing was lost. What remains is compared letter by letter, sixteen proteins at a time, on every core and the graphics chip together.
+gyrase never skips one that belongs on your list, and for hemoglobin it still answers in a sixth of the time. Before it compares a protein in full, it works out the highest score that protein could possibly reach. If your list is already full of better ones, the protein is out, and nothing was lost. What remains is compared letter by letter, sixteen proteins at a time, on every core and the graphics chip together.
 
 <div align="center">
   <picture>
@@ -40,19 +40,19 @@ gyrase never skips one that belongs on your list, and still answers in a sixth o
 
 ## Start
 
-Download it for a Mac with Apple silicon, or take `gyrase-linux-x86_64` or `gyrase-linux-arm64` instead. There is nothing to install and nothing else it needs.
+Download it for a Mac with Apple silicon, or take `gyrase-linux-x86_64` or `gyrase-linux-arm64` instead. It is one file of about two megabytes that needs nothing else.
 
 ```sh
 curl -fL https://github.com/zaydiscold/gyrase/releases/latest/download/gyrase-macos-arm64.tar.gz | tar xz
 cd gyrase
-./gyrase search --view -n 1 examples/hba_human.fa examples/globins.fa      # the picture above
+./gyrase search --view -n 1 examples/hba_human.fa examples/globins.fa   # as above
 ```
 
 Now the real thing: hemoglobin against Swiss-Prot, every protein that people have described by hand.
 
 ```sh
 curl -fLO https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz
-./gyrase index uniprot_sprot.fasta.gz sprot.gyr            # once, takes a second or two
+./gyrase index uniprot_sprot.fasta.gz sprot.gyr    # once, takes a second or two
 ./gyrase search -n 5 examples/hba_human.fa sprot.gyr
 ```
 
@@ -73,7 +73,7 @@ Your hemoglobin is the same, letter for letter, in a bonobo and a chimpanzee. A 
 
 | You want to | Command | Instead of | How much faster |
 |---|---|---|---|
-| find the proteins most like yours | `search`, `index` | BLAST, SWIPE | **6x**, **5x** |
+| find the proteins most like yours | `search`, `index` | BLAST, SWIPE | **6x**, **5x** for hemoglobin |
 | know how alike all the sequences in a file are | `all-pairs` | EMBOSS needleall | **86x** |
 | number an antibody or T cell receptor and find its loops | `antibody` | ANARCI | **72x** |
 | count molecules instead of PCR copies in a BAM file | `dedup` | UMI-tools | **28 to 53x** |
@@ -82,13 +82,13 @@ Your hemoglobin is the same, letter for letter, in a bonobo and a chimpanzee. A 
 | count reads, bases, N50, GC and quality | `stats` | seqkit | **2 to 5x** |
 | get the other strand of DNA | `revcomp` | seqkit | **2.2x** |
 | turn DNA into protein, in any of the 27 genetic codes | `translate` | seqkit | **1.6x** |
-| line up one sequence with others, proteins or DNA | `align` | | not raced |
-| count the short words in reads or a genome | `kmers` | | not raced |
-| get mass, pI, charge and absorbance of a protein | `protein` | | not raced |
+| line up one sequence with others, proteins or DNA | `align` | EMBOSS water, needle | not raced yet |
+| count the short words in reads or a genome | `kmers` | Jellyfish | not raced yet |
+| get mass, pI, charge and absorbance of a protein | `protein` | ProtParam | not raced yet |
 
 `gyrase COMMAND --help` explains each one. Most of these are one kind of job on one laptop: [the benchmarks](docs/benchmarks.md) say which, with memory, processor time and the cases where the lead is smaller.
 
-The last big number is not about the language. trimAl compares every sequence with every other one to find the misfits. That is not needed: how many sequences have a gap in a column is the same number whoever asks. Count each column once, and three minutes become a fiftieth of a second.
+The 10,000 is not about the language. trimAl compares every sequence with every other one to find the misfits. That is not needed: how many sequences have a gap in a column is the same number whoever asks. Count each column once, and three minutes become a fiftieth of a second.
 
 <div align="center">
   <picture>
@@ -97,15 +97,15 @@ The last big number is not about the language. trimAl compares every sequence wi
   </picture>
 </div>
 
-A few you can paste:
+A few to paste:
 
 ```sh
-gyrase antibody -s kabat herceptin.fa                      # chain, species, the three loops, every residue numbered
-gyrase dedup --paired -I reads.bam -S unique.bam           # one copy of each molecule, chosen as UMI-tools does
-gyrase trim proteins.aln --cds genes.fa > codons.fa        # trim on the protein, write the codons
-gyrase translate -T 2 --genes mitochondria.fna             # human mitochondria have their own genetic code
-gyrase all-pairs --matrix family.fa                        # a square table of percent identity
-zcat reads.fq.gz | gyrase stats -                          # everything reads from a pipe
+gyrase antibody -s kabat herceptin.fa               # chain, loops, every residue numbered
+gyrase dedup --paired -I reads.bam -S unique.bam    # one copy of each molecule
+gyrase trim proteins.aln --cds genes.fa             # trim on the protein, get the codons
+gyrase translate -T 2 --genes mitochondria.fna      # mitochondria have a code of their own
+gyrase all-pairs --matrix family.fa                 # a square table of percent identity
+samtools fastq reads.bam | gyrase stats -           # a dash reads from a pipe
 ```
 
 ## Files people really have
@@ -139,7 +139,7 @@ The scripts are in [tools](tools) and need nothing but Python. If you find a fil
 
 ## What it does not do
 
-- **The lead over BLAST depends on the question.** It is six times for a short protein with many relatives and shrinks when you ask for hundreds of hits, or when a protein has hardly any relatives and little can be ruled out early. [The numbers](docs/benchmarks.md#when-the-lead-shrinks).
+- **The lead over BLAST depends on the protein.** With plenty of relatives, a good list fills at once and nearly everything else is ruled out early. Without them there is little to rule out. Of twenty proteins picked at random, gyrase needed less work than SWIPE for all twenty and less than BLAST for twelve, from ten times less to a third more. A list of hundreds of hits narrows the gap too. [The numbers](docs/benchmarks.md#when-the-lead-shrinks).
 - **It wants more memory than its rivals for a search:** 309 MB for Swiss-Prot, where BLAST takes 224 and SWIPE 28.
 - **`align` is for genes and proteins,** not for whole genomes. It is exact, and exact takes quadratic time.
 - **`dedup` reads barcodes from the read name only,** not from a BAM tag, and does not count per gene or per cell.

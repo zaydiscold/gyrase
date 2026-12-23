@@ -1,201 +1,111 @@
-# Findings, 22 December 2026
+# What we found out
 
-Blood 0.0.19 (macOS arm64), Biopython 1.89, seqkit 2.14.0.
+Notes from building gyrase, 22 and 23 December 2026. Timings are in [benchmarks.md](benchmarks.md), strange files in [edge-cases.md](edge-cases.md).
 
-## Biopython cannot report a pI below 4.05
+- [How the search skips without missing](#how-the-search-skips-without-missing)
+- [What did not work](#what-did-not-work)
+- [An alignment filter that need not compare](#an-alignment-filter-that-need-not-compare)
+- [Trimming: where trimAl and gyrase differ](#trimming)
+- [Antibodies: where ANARCI and gyrase differ](#antibodies)
+- [All pairs: where EMBOSS scores too low](#all-pairs)
+- [A pI below 4.05](#a-pi-below-405)
+- [Blood 0.0.19](#blood-0019)
 
-`IsoelectricPoint.pi()` searches between pH 4.05 and 12, so very acidic proteins all come out as 4.05.
+## How the search skips without missing
 
-    from Bio.SeqUtils.IsoelectricPoint import IsoelectricPoint as I
-    p = I("DDEEDDEE"); p.pi(), p.charge_at_pH(p.pi())   # 4.0500, -2.306
+The honest way to find the best matches is to line up the query with every protein in the library and score each one (Smith and Waterman, 1981). BLAST avoids that by looking for short words the two have in common. It is a good guess, but a guess.
 
-A pI is the pH where net charge is zero, so that answer is wrong by its own charge function. `gyrase`
-uses the same pK values and searches 0 to 14. `crosscheck.py` tests the definition instead of the number.
+gyrase drops a protein only when it can show that the protein cannot make the list:
 
-Someone else had already reported it: [biopython#5312](https://github.com/biopython/biopython/issues/5312),
-10 September 2026, still open. Three fixes were proposed (#5324, #5356, #5408) and all were closed unmerged.
+1. **Guess first, but only to set the bar.** The proteins that share the most short words with the query are scored in full. If you want ten hits, the tenth best score so far is the bar.
+2. **What could it earn at best?** Every letter earns at most a known number of points. If all letters of a protein together stay below the bar, it is out.
+3. **What would it have to share?** Each difference costs points and breaks at most five words of five letters. To reach the bar a protein must keep a certain number of words. Fewer, and it is out.
+4. **Try a part.** Score some rows of the query, or the first letters of a short protein, and add the most that the rest could earn. Below the bar means out.
+5. **Score roughly, but never too low.** Eight columns share one gap, as if a gap opened anywhere among them reached all of them at the lowest price. That takes 4 steps a cell instead of 9, and the result is never below the true score. Most strangers still end up below the bar.
+6. **Score exactly** what is left.
 
-## Blood: a tuple variant in a subcommand enum gives an internal error
+Everything that was dropped has ten better ones above it, so the list is what a full search gives. We checked: 200 proteins drawn at random from Swiss-Prot, for 1, 10 and 100 hits, on the graphics chip, the processor and both. All lists were identical to those of version 0.3.0, which scored everything.
 
-    @derive(cli.Command) pub struct A { @cli.Command(positional: true) file: str }
-    @derive(cli.Command) pub enum Cmd { One(A), Two(A) }
+Steps 5 and 6 work on sixteen proteins at once in one-byte numbers, as in [SWIPE](https://doi.org/10.1186/1471-2105-12-221). Scores past 254 are done again in 16 bits, and past 65,534 one at a time. Skipping by upper bounds is an idea of [Itoh, Goto, Akutsu and Kanehisa](https://pubmed.ncbi.nlm.nih.gov/15509606/) from 2005.
 
-`blood check` says `generator ...: encode: malformed at 594`. Named fields work: `One { args: A }`.
-Cause: the derive always writes a struct literal, so a tuple variant gets a field called `0`, which cannot
-be encoded. Reported with a fix and tests as [blood#428](https://github.com/anomalyco/blood/issues/428); a maintainer has picked it up.
-Blood takes issues, not outside pull requests.
+On a Mac the graphics chip starts with the longest proteins and the processor with the shortest, and they work towards each other until they meet. The chip pays off from about 10 million letters, because opening it takes 50 ms.
 
-## Blood 0.0.19: its GPU package only simulates
+**Is the score right?** 7,110 pairs agree with Biopython, on both sides of 254 and 65,534. Three proteins against all of Swiss-Prot agree with Parasail 2.6.2 on 1,728,143 of 1,728,219 scores. The other 76 proteins hold a `U` or an `O`, which Parasail scores by another rule. Biopython, given `X` for those letters, agrees with gyrase on all 76.
 
-`blood pkg add gpu` works and a program using it builds and runs, but its only device is `Gpu.Sim`, which logs calls and
-never runs the shader. One that should double `1 2 3 4` gave back `1 2 3 4` without an error. Blood can send
-Objective-C messages itself (`@objc`), and the same shader through Metal gave `2 4 6 8`. `gpu.blood` works that way.
+**The E-value** uses NCBI's constants and the length correction of BLAST (Park and others, 2012). It is what BLAST prints when its composition adjustment is off.
 
-## Blood 0.0.19: a Mac-only call must be guarded in its own function
+**The prepared library** is the sequences in the form the search needs, which the system maps into memory instead of reading. Each part has a checksum. Random damage to such a file once crashed the program, and that is how the checksums got there.
 
-An `extern service` marked `@target(os: "macos")` keeps a Linux build from linking Mac code. But guarding the caller is not
-enough: with `if std.os.target() is .MacOs { g() }`, `blood build --target x86_64-unknown-linux-gnu` still says `foreign
-symbol ... is reachable` when the native call is inside `g`. The check has to stand in the function that makes the call.
+## What did not work
 
-## Blood 0.0.19: a C result of `Option<Handle>` needs a private field, and the error does not say so
+Ideas that sounded good and lost. If you are about to try one of them, here is a head start:
 
-    @derive(Copy) @repr(transparent) pub struct Handle { raw: u64 }         // has to be `priv raw: u64`
-    extern service C { fn get() -> Option<Handle> = "getpid" }
+- **A tighter bound from tables of three, six or nine letters of the query.** Hardly tighter than step 2, and slower to compute than it saved.
+- **Counting the longest common subsequence with bit tricks.** Very fast, but unrelated proteins share far too long a subsequence for the bound to rule them out.
+- **A bound from amino acid composition alone.** Proteins resemble each other in composition more than you would think.
+- **Lining up blocks of letters first.** Safe blocks are so generous that nearly everything passes.
+- **Asking for significant hits only, to save time.** With `-e 0.001` the bar never falls into the noise, yet for a short protein even that bar is too low for the bounds to bite.
 
-Calling `get` fails with only `[lower] unsupported effects`, although plain `-> Handle` is fine. The compiler has a clear message
-for this and shows it for exported functions, not for imported ones. Reported as
-[blood#634](https://github.com/anomalyco/blood/issues/634).
+What did help at the end was dull: for a protein of 64 letters, three quarters of the instructions were bookkeeping around the scoring and not scoring. Removing it nearly halved them.
 
-## Exact protein search
+## An alignment filter that need not compare
 
-`gyrase search` scores the query against every sequence with Smith-Waterman, BLOSUM62 and gaps of 11 + length.
-Sixteen targets are scored at once with one byte per cell (Rognes 2011, doi:10.1186/1471-2105-12-221). Scores
-past 254 are redone eight at a time in 16 bits, and past 65,534 one at a time.
+trimAl's `-resoverlap R -seqoverlap S` keeps a sequence when at least S% of its positions are good. A position is good when at least R of the other sequences have the same kind of thing there: a letter, a gap, or an unknown.
 
-`--gpu` does the same on the graphics processor. The query is cut into strips of 16 rows, and up to 32 GPU threads
-form a chain in which each hands its strip's bottom edge straight to the next, so little goes through memory. Scores
-are 16-bit floats, exact up to 2,048; from 2,016 up they are redone in 32-bit integers. Sequences over 262,144 letters
-go to the processor, so that no single step can freeze the screen.
+trimAl asks every sequence about every other. But how many sequences have a gap in a column is the same number whoever asks. `gyrase prune` counts each column once and looks every position up. It would be about as fast in C++. The method makes the difference and not the language. A user of trimAl [gave up after 16 hours](https://github.com/inab/trimal/issues/127) on 200,000 sequences; this takes less than a second.
 
-### Is it right
+It was written from trimAl's documentation and output, not from its code, which is under the GPL. 1,797 of 1,800 random alignments gave the same file as trimAl 1.5.1, byte for byte. The other three are the first line here:
 
-- 7,110 pairs against Biopython in `crosscheck.py`, among them scores on both sides of 254 and 65,534.
-- Every score of three real proteins against all of Swiss-Prot (576,073 sequences, 209,202,719 letters,
-  downloaded 22 December 2026) against native Parasail 2.6.2: 1,728,143 of 1,728,219 are equal. The other 76 are
-  all proteins holding `U` or `O`, which Parasail scores by another convention. Biopython, given `X` for those
-  letters, agrees with `gyrase` on all 76.
-- The GPU gives the same scores as the processor on all 1,728,219, and the same output byte for byte.
-
-### Speed
-
-M4 Pro (10 fast and 4 slow processor cores, 20 GPU cores), macOS 27.2.1, every rival a native ARM build (Bioconda,
-NCBI). Best of 6 interleaved runs for hemoglobin (P69905) and of 4 for EGFR (P00533), medians in brackets. The machine
-was busy (load average 30 and 97). Times include start-up and reading the library.
-
-| Tool | Hemoglobin: clock, processor | EGFR: clock, processor | Memory |
-|---|---|---|---|
-| gyrase --gpu | 0.19 s (0.20), 0.45 s | 0.84 s (0.86), 0.46 s | 691 MB |
-| gyrase | 0.25 s (0.26), 2.23 s | 1.97 s (2.40), 16.5 s | 610 MB |
-| Parasail, 14 threads | 1.84 s (2.06), 9.32 s | 4.81 s (6.28), 38.2 s | 565 MB |
-| ssearch36, 10 threads | 2.64 s (2.78), 11.3 s | 4.56 s (6.29), 41.0 s | 384 MB |
-| blastp, 14 threads | 0.34 s (0.40), 1.00 s | 0.88 s (1.00), 5.08 s | 229 MB |
-
-A second race of the three fastest at load 125 to 135 (best of 10 and of 8): hemoglobin 0.23 s on the GPU, 0.35 s on the
-processor, 0.38 s for blastp; EGFR 0.82, 1.67 and 0.82 s.
-
-Where the GPU starts to pay, from an earlier separate build of the same kernel: it lost to the processor below about 5
-million letters and won from about 10 million, because opening the GPU takes about 50 ms.
-
-Reading the library was the largest cost for a short query. One thread took 0.28 s for Swiss-Prot. Now each thread
-reads its own 4 MB pieces, cut where a line starts with `>`, and a count replaces the sort by length: 0.12 s.
-
-Not quite equal work between the rivals: ssearch36 also fits its own statistics and aligns the hits it prints. Parasail writes a line
-for every pair (here to /dev/null). blastp skips most of the library and reads a prebuilt index (7 s, 336 MB). ssearch36
-runs vector code written for Intel and translated to ARM when it was compiled (SIMDe). Intel machines were not tested,
-and the comparison may come out differently there.
-
-    gyrase search -n 5 hba.fa uniprot_sprot.fasta
-    ssearch36 -q -s BL62 -f -11 -g -1 -T 10 -m 8 -b 5 -d 0 hba.fa uniprot_sprot.fasta
-    parasail_aligner -a sw_striped_profile_neon_128_sat -x -e 1 -o 12 -m blosum62 -t 14 -f uniprot_sprot.fasta -q hba.fa -g /dev/null
-    blastp -query hba.fa -db sp -num_threads 14 -outfmt 6 -max_target_seqs 5 -comp_based_stats 0 -seg no
-
-### Does checking everything find more
-
-Slightly. Hemoglobin against Swiss-Prot, counting proteins named as globins that rank above the Nth unrelated one:
-
-| | 1st | 10th | 50th |
-|---|---|---|---|
-| gyrase | 968 | 981 | 991 |
-| blastp, default | 961 | 974 | 979 |
-| blastp, no composition adjustment | 967 | 971 | 975 |
-
-One family, one query, judged by protein name. It is a hint, not a benchmark.
-
-## Alignment filter
-
-trimAl's `-resoverlap R -seqoverlap S` keeps a sequence when at least S% of its positions are good. A position is good
-when at least R of the other sequences have the same kind of thing in that column: a letter, a gap, or an unknown
-(`N` or `X`). A user reported it unfinished after 16 hours on about 200,000 sequences of 5,000 letters
-([trimal#127](https://github.com/inab/trimal/issues/127), 14 March 2026, open).
-
-trimAl compares every sequence with every other one. That is not needed: how many sequences have a gap in a column is
-the same number whoever asks. `gyrase prune` counts each column once, then looks each position up. `prune.blood` was
-written from trimAl's documentation and its output, not its code, which is under the GPL.
-
-### Is it right
-
-`crosscheck.py` compares 300 random alignments with the definition in exact fractions: 300 of 300. Against trimAl 1.5.1,
-1,797 of 1,800 random alignments gave the same file, byte for byte. So did 1,000, 2,000 and 4,000 sequences of 5,000
-letters. The three others are the first of these differences:
-
-| Case | trimAl 1.5.1 | gyrase |
+| | trimAl 1.5.1 | gyrase |
 |---|---|---|
-| 26 sequences, `-resoverlap 0.6`, 15 of the other 25 agree | not enough: it stores 0.6 as 0.60000002 and asks for 16 | enough, 15 of 25 is 0.6 |
-| lower case `n` or `x` (MAFFT writes DNA in lower case) | a letter | unknown, like `N` and `X` |
+| 15 of 25 others agree, `-resoverlap 0.6` | not enough: 0.6 is stored as 0.60000002, so it asks for 16 | enough, 15 of 25 is 0.6 |
+| lower case `n` or `x` | a letter | unknown, like `N` and `X` |
 | `.` for a gap | a letter | a gap |
-| DNA or protein | its own guess | DNA when over 70% of letters are A, C, G, T, U or N |
 
-The first was found by trying 210 combinations of sequence count and threshold: trimAl is off by one in 3 of them.
+## Trimming
 
-### Speed
+`gyrase trim` follows the rules in the papers of [trimAl](https://doi.org/10.1093/bioinformatics/btp348) and [ClipKIT](https://doi.org/10.1371/journal.pbio.3001007). On random alignments, 840 of 840 agree with trimAl and 160 of 160 with ClipKIT. A larger set with odd corners has 137 of 2,762 that differ from trimAl:
 
-M4 Pro, load average 37 to 53, synthetic DNA alignments of 5,000 columns where one sequence in ten lines up badly.
-gyrase: median of 8 runs, whole program, output to /dev/null. trimAl: processor time of one run. pytrimal
-0.8.5, the vectorised version: one run, loading included.
+- 100 times trimAl kept fewer columns than its own `-cons` asks for. With four columns and `-cons 60` it kept two, which is 50%. gyrase keeps three.
+- 18 times several columns were equally good, and the two chose different ones.
+- The rest is about dots, lower case and the letters `B` and `Z`.
 
-| Sequences | gyrase | pytrimal | trimAl |
-|---|---|---|---|
-| 500 | 0.01 s | 0.42 s | 2.7 s |
-| 1,000 | 0.014 s | 1.8 s | 11.5 s |
-| 2,000 | 0.014 s | 4.4 s | 45.5 s |
-| 4,000 | 0.019 s | 12.1 s | 193 s |
-| 200,000 (1 GB) | 0.49 s, or 0.73 s written to disk | | |
+**pytrimal is not trimAl** when similarity counts. Of 120 alignments trimmed at a similarity threshold, 52 lost other columns than with trimAl 1.5.1. If your pipeline switched from one to the other, look at that.
 
-Both others take about four times as long for twice the sequences. Carried on to 200,000 that is 5.6 days for trimAl and 8 hours
-for pytrimal; those two are estimates, nobody waited. gyrase used 1.0 GB of memory there. With one thread it took 0.57 s, so
-neither the cores nor the language explain the gain. The same method would be about as fast in C++.
+## Antibodies
 
-## Damaged files
+2,988 chains, from the PDB and joined from germline genes. gyrase and ANARCI find the same chains in every record. They give the same number to 99.8% of the residues, and exactly the same numbering to 2,969 chains. Where they part:
 
-The 45 awkward files in `tools/awkward.py` through `gyrase stats`, `seqkit stats` 2.14.0 and Biopython 1.89. Where they part:
+- For 8 chains the profiles of two species fit equally well, and the two chose different ones.
+- On chains with a very long third loop, ANARCI gives up the end of the domain. gyrase keeps it.
+- On some shortened chains ANARCI loses two or three residues that it had already placed. A run of 104 matched residues comes back as 102.
 
-| File | gyrase | seqkit 2.14.0 | Biopython |
-|---|---|---|---|
-| gzip cut near its end | refused | can print a lower count, no message, exit 0 | refused |
-| spaces inside or after sequence lines | not counted | counted as letters | not counted |
-| old Mac line ends | refused | 1 empty record | reads them |
-| a quality below `!` | refused | crashes with `stats -a` | refused |
-| `+` name differs from `@` name | refused | accepted | refused |
-| zero bytes in a sequence | refused | counted as letters | counted as letters |
-| zero padding after gzip data | read | refused | read |
-| bgzip end marker missing | read, with a warning | read | read |
-| blank lines or a byte order mark first | read | read | refused |
+Agreement is not truth. Where the answer is known, because the chain was put together from known genes, **both** tools misplace some residues in the framework: each gets 1,634 of 2,100 whole V segments right. `gyrase antibody --germline` looks unmutated V segments up instead and gets 2,096.
 
-The cut gzip file: 20,000 reads, 51,818 bytes, last 3,000 bytes removed. seqkit reports 18,804 reads and success.
-Larger cuts do give an error. Both seqkit faults were already known and are fixed in its source since October 2026
-([#610](https://github.com/shenwei356/seqkit/issues/610), [#598](https://github.com/shenwei356/seqkit/issues/598)), but
-2.14.0 is still the newest release.
+## All pairs
 
-`gyrase` got five of these wrong itself until this comparison: spaces, old Mac line ends, bad qualities, `+` names and
-zero bytes.
+EMBOSS `needleall` 6.6.0 reports a lower score than is possible for 338 of 7,675 random pairs, most of them with a sequence of a single letter. `W` against `WA` scores 11 with free ends; EMBOSS says 1. All of gyrase's scores equal the best that Biopython finds. On 703 pairs of real proteins, all three agree.
 
-## Speed against seqkit
+## A pI below 4.05
 
-M4 Pro, best of 4 interleaved runs, output to /dev/null, on a very busy machine (load average 254 to 316).
-Synthetic data: 700,000 reads of 150 bases, and 200 megabases of FASTA.
+The pI of a protein is the pH at which its charges cancel out. Biopython 1.89 looks for it between 4.05 and 12, so every very acidic protein comes out as 4.05, and every very basic one as 12:
 
-| Task | gyrase | seqkit | Clock | Processor time |
-|---|---|---|---|---|
-| stats, FASTQ 222 MB | 0.178 s | 0.669 s | 3.8x | 4.8x |
-| stats, FASTQ.gz 93 MB | 0.488 s | 0.987 s | 2.0x | 3.0x |
-| stats, FASTA 203 MB | 0.060 s | 0.281 s | 4.7x | 5.0x |
-| reverse complement | 0.114 s | 0.254 s | 2.2x | 5.2x |
-| translate, frame 1 | 0.943 s | 1.545 s | 1.6x | 1.7x |
+```python
+from Bio.SeqUtils.IsoelectricPoint import IsoelectricPoint as I
+p = I("DDEEDDEE"); p.pi(), p.charge_at_pH(p.pi())   # 4.05, and a charge of -2.3 there instead of 0
+```
 
-`seqkit stats -a` also computes quartiles, gaps and average quality, so the stats rows are not equal
-work. Reverse complement and translate are: their output was byte-identical. Counting 21-mers in the FASTQ
-took 5.4 s and 322 MB, with no rival measured.
+gyrase uses the same constants and looks from 0 to 14. In Biopython, starting `pi()` with `min_=0, max_=14` does it. It was reported in [biopython#5312](https://github.com/biopython/biopython/issues/5312).
 
-Reading a file a piece at a time cut memory from 231 MB to 4 MB for the plain FASTQ. It made gzip slower:
-about 0.46 s of processor time against 0.21 s when the whole file was unpacked at once, because Blood 0.0.19's streaming
-gzip decoder has a slower inner loop than its one-shot one. Memory won: 11 MB against 310 MB.
+## Blood 0.0.19
+
+Blood is pre-alpha, and this was a real program for it to chew on. What we met:
+
+- **Two commands in a tuple variant crash the generator.** `enum Cmd { One(A), Two(A) }` gives `encode: malformed at 594`; `One { args: A }` works. Reported with a fix as [blood#428](https://github.com/anomalyco/blood/issues/428).
+- **`Option<Handle>` as the result of a C function** needs a private field in `Handle`, and the error does not say so. Reported as [blood#634](https://github.com/anomalyco/blood/issues/634).
+- **The `gpu` package only pretends.** Its one device logs the calls and never runs the shader, without an error. gyrase talks to Metal through `@objc` instead.
+- **Mac-only calls must be guarded in the function that makes them,** not in its caller, or a Linux build says `foreign symbol ... is reachable`.
+- **A struct that borrows a slice passes `blood check`, but not `blood build`,** once it goes into a `Vec`: `function returns a borrowed register as owned`. Owning a copy avoids it.
+- **A rotation by a variable goes through memory.** `alignr(a, b, k)` is one instruction when `k` is known beforehand. In a loop over `[8, 4, 2, 1]` it was a sixth of our running time.
+
+What we liked: vectors, threads and tests on random input all come with the language, and the hot loops come out as tight as we could have written them by hand.

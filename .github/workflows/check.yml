@@ -2,40 +2,36 @@ name: check
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md']
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
+  workflow_call:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  check:
+  linux:
     strategy:
       fail-fast: false
       matrix:
         include:
           - { on: ubuntu-24.04, blood: linux-x86_64, seqkit: linux_amd64 }
           - { on: ubuntu-24.04-arm, blood: linux-arm64, seqkit: linux_arm64 }
-          - { on: macos-15, blood: macos-arm64, seqkit: darwin_arm64 }
     runs-on: ${{ matrix.on }}
     timeout-minutes: 30
     env:
-      BLOOD: 0.0.19
       SEQKIT: 2.14.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
-      - name: Install Blood, seqkit and Biopython
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }   # ClipKIT 2.17 runs on no other
+      - run: tools/install_blood.sh ${{ matrix.blood }} "$RUNNER_TEMP/tools"
+      - name: Install the tools to compare with
         run: |
-          mkdir "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
-          from=https://github.com/anomalyco/blood/releases/download/v$BLOOD
-          curl -fsSLO "$from/blood-$BLOOD-${{ matrix.blood }}.tar.gz"
-          curl -fsSL "$from/SHA256SUMS.txt" | grep " blood-$BLOOD-${{ matrix.blood }}.tar.gz$" | shasum -a 256 -c
-          mkdir blood && tar -xzf blood-*.tar.gz -C blood
-          curl -fsSL "https://github.com/shenwei356/seqkit/releases/download/v$SEQKIT/seqkit_${{ matrix.seqkit }}.tar.gz" | tar -xz
-          echo "$PWD/blood" >> "$GITHUB_PATH"
-          python -m pip install -q biopython==1.89
+          curl -fsSL "https://github.com/shenwei356/seqkit/releases/download/v$SEQKIT/seqkit_${{ matrix.seqkit }}.tar.gz" | tar -xz -C "$RUNNER_TEMP/tools"
+          python -m pip install -q -r tools/requirements.txt
       - run: blood lint
-      # A virtual GPU compiles every kernel from nothing, which takes longer than the usual 30 seconds.
       - run: blood test --timeout=300
-      - run: blood build gyrase.main -o bin/gyrase
+      - run: blood build gyrase.main --release -o bin/gyrase
       - run: python tools/crosscheck.py bin/gyrase "$RUNNER_TEMP/tools/seqkit"
+      - run: python tools/rivals.py bin/gyrase
+      - run: python tools/fuzz.py bin/gyrase 400

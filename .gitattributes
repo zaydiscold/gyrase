@@ -1,1 +1,6 @@
 * text=auto eol=lf
+*.bam binary
+# Python only checks the program and draws the pictures.
+tools/** linguist-vendored
+docs/** linguist-documentation
+examples/** linguist-documentation
