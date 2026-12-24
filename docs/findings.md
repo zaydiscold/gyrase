@@ -52,7 +52,7 @@ What did help at the end was dull: for a protein of 64 letters, three quarters o
 
 trimAl's `-resoverlap R -seqoverlap S` keeps a sequence when at least S% of its positions are good. A position is good when at least R of the other sequences have the same kind of thing there: a letter, a gap, or an unknown.
 
-trimAl asks every sequence about every other. But how many sequences have a gap in a column is the same number whoever asks. `gyrase prune` counts each column once and looks every position up. It would be about as fast in C++. The method makes the difference and not the language. A user of trimAl [gave up after 16 hours](https://github.com/inab/trimal/issues/127) on 200,000 sequences; this takes less than a second.
+trimAl asks every sequence about every other. But how many sequences have a gap in a column is the same number whoever asks. `gyrase prune` counts each column once and looks every position up. It would be about as fast in C++. The method makes the difference and not the language. The idea is not new: Matthieu Vilain [proposed it to trimAl](https://github.com/inab/trimal/issues/127) after 16 hours were not enough for 200,000 sequences, and wrote a Python version that took about 5 minutes and 36 GB. `gyrase prune` keeps only three counts per column. On a made-up alignment of that size it takes less than a second and 1.05 GB, about the size of the file.
 
 It was written from trimAl's documentation and output, not from its code, which is under the GPL. 1,797 of 1,800 random alignments gave the same file as trimAl 1.5.1, byte for byte. The other three are the first line here:
 

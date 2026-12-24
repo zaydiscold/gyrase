@@ -88,7 +88,7 @@ Your hemoglobin is the same, letter for letter, in a bonobo and a chimpanzee. A 
 
 `gyrase COMMAND --help` explains each one. Most of these are one kind of job on one laptop: [the benchmarks](docs/benchmarks.md) say which, with memory, processor time and the cases where the lead is smaller.
 
-The 10,000 is not about the language. trimAl compares every sequence with every other one to find the misfits. That is not needed: how many sequences have a gap in a column is the same number whoever asks. Count each column once, and three minutes become a fiftieth of a second.
+The 10,000 is not about the language. trimAl compares every sequence with every other one to find the misfits. That is not needed: how many sequences have a gap in a column is the same number whoever asks. Count each column once, and three minutes become a fiftieth of a second. Matthieu Vilain [proposed this to trimAl](https://github.com/inab/trimal/issues/127) first.
 
 <div align="center">
   <picture>

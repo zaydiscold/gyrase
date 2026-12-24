@@ -93,7 +93,7 @@ One family, judged by name. It is a hint, not a study.
 | 4,000 | **0.019 s** | 12.1 s | 193 s |
 | 200,000 | 0.73 s | about 8 hours (estimate) | over 5 days (estimate) |
 
-trimAl and pytrimal compare every sequence with every other, so twice the sequences take four times as long. gyrase counts each column once. The two estimates carry that on; somebody who tried it [gave up after 16 hours](https://github.com/inab/trimal/issues/127).
+trimAl and pytrimal compare every sequence with every other, so twice the sequences take four times as long. gyrase counts each column once. The two estimates carry that on; for Matthieu Vilain, [16 hours were not enough](https://github.com/inab/trimal/issues/127). The Python version in that report, which also counts each column once, took about 5 minutes.
 
 **Columns that say little**, 2,000 proteins by 5,000 columns, four rounds:
 

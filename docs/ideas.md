@@ -12,7 +12,7 @@ A slow tool gets faster in one of three ways, and it pays to know which before s
 
 | Tool | What was slow | Now |
 |---|---|---|
-| [trimAl](https://github.com/inab/trimal) | the overlap filter: [unfinished after 16 hours](https://github.com/inab/trimal/issues/127) on 200,000 sequences | `prune`, 0.7 s |
+| [trimAl](https://github.com/inab/trimal) | the overlap filter: [unfinished after 16 hours](https://github.com/inab/trimal/issues/127) on 200,000 sequences | `prune`, 0.7 s, by the method proposed in that report |
 | [EMBOSS needleall](https://emboss.sourceforge.net) | [10,000 sequences, all against all: over 10 hours](https://www.biostars.org/p/402368/) | `all-pairs`, about 6 minutes by the measured rate |
 | [UMI-tools](https://github.com/CGATOxford/UMI-tools) | [77 million read pairs: about 8 hours and 24 GB](https://github.com/CGATOxford/UMI-tools/issues/711) | `dedup`, 28 to 53 times faster on smaller files |
 | [ANARCI](https://github.com/oxpig/ANARCI) | starts HMMER and writes files for every batch | `antibody`, 72 times faster |
