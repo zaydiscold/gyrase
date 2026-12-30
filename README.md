@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/zaydiscold/gyrase.svg)](https://bloodpkg.org/pkg/zaydiscold/gyrase/)
+
 <div align="center">
   <img src="docs/images/logo.svg" alt="" width="96" height="96" />
   <h1>gyrase</h1>
