@@ -1,0 +1,41 @@
+namespace gyrase
+
+/// A few records of random proteins, and a damaged one at the end if `broken`.
+fn proteins(mut random: std.Tape, count: u64, broken: bool) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let file = std.bytes.Bytes.new()
+    let seqs: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let s: Vec<u8> = []
+        for _ in 0..random.pick(50) { s.push(b"ARNDCQEGHILKMFPSTWYV"[random.pick(20)]) }
+        file.push_str(">t$i\n")
+        file.push_bytes(s)
+        file.push_byte('\n')
+        seqs.push(s)
+    }
+    if broken { file.push_str(">bad\nA\x01\n") }
+    (seqs, file.into_vec())
+}
+
+test "align prints the alignment of each target in the order of the file, and then what is wrong" (seed: u64, mut random: std.Tape) {
+    let broken = random.pick(2) == 0
+    let global = random.pick(2) == 0
+    let count = random.pick(60) + 1
+    let (seqs, file) = proteins(mut random, count, broken)
+    let want = std.bytes.Bytes.new()
+    want.push_str("query\ttarget\tscore\tidentity(%)\tq_start\tq_end\tt_start\tt_end\tcigar\n")
+    let o = gyrase.align.Options { mode: if global { .Global } else { .Local }, scoring: .Blosum62, open: 11, extend: 1 }
+    for i in 0..seqs.len() {
+        let r = gyrase.align.align(seqs[0], seqs[i], o)?
+        want.push_str("t0\tt$i\t${r.score}\t${gyrase.command.percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.write("/t.fa", file)?
+        let out = std.bytes.Bytes.new()
+        let complaint = try { align(AlignArgs { global, dna: false, query: "/t.fa", target: "/t.fa" }, mut out)?; "" } catch {
+            gyrase.stream.Broken { why, .. } => why,
+            _ => ?,
+        }
+        assert out.view_of() == want.view_of()
+        assert complaint == if broken { "record ${seqs.len() + 1}: the sequence holds a byte that is not a letter" } else { "" }
+    }
+}

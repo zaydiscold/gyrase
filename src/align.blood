@@ -98,91 +98,156 @@ const INS: u8 = 3
 const DEL_EXT: u8 = 4
 const INS_EXT: u8 = 8
 
-/// Everything about two sequences that the sweep needs. `pairs` has a row of scores against the target for
-/// each different letter of the query, and `kind[i]` is the row of query letter `i`.
-struct Job { q: Vec<u8>, t: Vec<u8>, kind: Vec<u64>, pairs: Vec<i32>, local: bool, open: i32, extend: i32 }
+/// Everything about two sequences that the sweep needs. The different letters of each are numbered, in `row` and
+/// `kind`. `scores` has a row for each letter of the query, with a score for each of the `kinds` letters of the target.
+struct Job { q: Vec<u8>, t: Vec<u8>, row: Vec<u8>, kind: Vec<u8>, kinds: u64, scores: Vec<i32>, top: i32, local: bool, open: i32, extend: i32 }
 
 fn Job.new(query: [u8], target: [u8], o: Options) -> Job {
-    let j = Job { q: upper(query), t: upper(target), kind: Vec.with_capacity<u64>(query.len()), pairs: [], local: o.mode == .Local, open: o.open, extend: o.extend }
-    let table = class_table()
-    let row: [u64; 256] = [256; 256]
-    let rows = 0u64
-    for a in j.q {
-        let r = row[a.to_u64()]
-        if r == 256 {
-            r = rows
-            row[a.to_u64()] = r
-            rows += 1
-            let base = table[a.to_u64()].to_u64() * 24
-            for b in j.t {
-                j.pairs.push(match o.scoring {
-                    .Blosum62 => BLOSUM62[base + table[b.to_u64()].to_u64()],
-                    .Dna { same, differ } => if a == b { same } else { differ },
-                })
+    let q = upper(query)
+    let t = upper(target)
+    let (row, above) = numbered(q)
+    let (kind, seen) = numbered(t)
+    let class = class_table()
+    let scores = Vec.with_capacity<i32>(above.len() * seen.len())
+    let top = 0i32
+    for a in above {
+        for b in seen {
+            let s = match o.scoring {
+                .Blosum62 => BLOSUM62[class[a.to_u64()].to_u64() * 24 + class[b.to_u64()].to_u64()],
+                .Dna { same, differ } => if a == b { same } else { differ },
             }
+            top = std.num.max(top, std.num.max(s, -s))
+            scores.push(s)
         }
-        j.kind.push(r)
     }
-    j
+    Job { q, t, row, kind, kinds: seen.len(), scores, top, local: o.mode == .Local, open: o.open, extend: o.extend }
+}
+
+/// Numbers the different letters of `seq` from 0, in the order in which they come. The number of each place, and the
+/// letter of each number.
+fn numbered(seq: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let number: [u8; 256] = [0; 256]
+    let known: [bool; 256] = [false; 256]
+    let letters: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(seq.len())
+    for b in seq {
+        if !known[b.to_u64()] {
+            known[b.to_u64()] = true
+            number[b.to_u64()] = letters.len().to_u8()
+            letters.push(b)
+        }
+        out.push(number[b.to_u64()])
+    }
+    (out, letters)
+}
+
+/// The best score of a cell at the left edge of row `i`.
+fn Job.side(x: Job, i: u64) -> i32 { if x.local || i == 0 { 0 } else { 0 - x.open - x.extend * i.to_i32() } }
+
+/// The traceback of a block of rows. Rows are kept in strips of eight, and in a strip each row lies one byte further
+/// on than the one above it, because that is how eight rows are worked out at once. When the rows do not fill their
+/// strips, the first strip has room to spare at its top.
+struct Trace { marks: Vec<u8>, from: u64, pad: u64, wide: u64 }
+
+const LANES: u64 = 8
+
+fn Trace.start(mut t: Trace, from: u64, to: u64, m: u64) {
+    t.from = from
+    t.pad = (LANES - (to - from) % LANES) % LANES
+    t.wide = (m + LANES) * LANES
+    // The marks of eight cells are written as 16 bytes, of which the last 8 do not matter.
+    t.marks.resize_u8((to - from + t.pad) / LANES * t.wide + LANES, 0)
+}
+
+/// Where the mark of row `i` and column 0 would be. Those of the next columns follow, eight bytes apart each.
+@inline
+fn Trace.row(t: Trace, i: u64) -> u64 {
+    let down = i - t.from - 1 + t.pad
+    down / LANES * t.wide + down % LANES * (LANES + 1)
+}
+
+/// How a cell was reached. Column 0 follows from the rules alone.
+@inline
+fn Trace.at(t: Trace, x: Job, i: u64, j: u64) -> u8 {
+    if j == 0 { return if x.local { STOP } else if i > 1 { INS | INS_EXT } else { INS } }
+    t.marks[t.row(i) + j * LANES]
 }
 
 /// One row of the sweep: the best score of each cell, and the best that ends in a gap in the target.
-struct Edge { best: Vec<i32>, ins: Vec<i32> }
+trait Edge {
+    fn first(x: Job) -> Self
+    fn twin(e: Self) -> Self
+    fn last(e: Self) -> i32
+    /// Works out rows `from + 1` to `to`, starting from the row in `e`, and leaves the last one there. With `keep`,
+    /// `trace` gets a mark for each cell. False if a score did not fit.
+    fn sweep(mut e: Self, x: Job, from: u64, to: u64, mut peak: Peak, keep: bool, mut trace: Trace) -> bool
+}
 
-fn Edge.twin(e: Edge) -> Edge { Edge { best: e.best.clone(), ins: e.ins.clone() } }
+/// For scores of any size, a cell at a time.
+struct Wide { best: Vec<i32>, ins: Vec<i32> }
 
 /// The best cell so far. Only the first of several equal ones counts.
 @derive(Copy)
 struct Peak { score: i32, i: u64, j: u64 }
 
-/// Works out rows `from + 1` to `to`, starting from the row in `e`, and leaves the last one there. With `keep`,
-/// `trace` gets a byte for each cell.
-fn Job.sweep(x: Job, from: u64, to: u64, mut e: Edge, mut peak: Peak, keep: bool, mut trace: Vec<u8>) {
-    let m = x.t.len()
-    let first = x.open + x.extend
-    for i in from + 1..=to {
-        let row = (i - from - 1) * (m + 1)
-        let diag = e.best[0]
-        if !x.local {
-            e.best[0] = 0 - x.open - x.extend * i.to_i32()
-            if keep { trace[row] = if i > 1 { INS | INS_EXT } else { INS } }
-        } else if keep { trace[row] = STOP }
-        let left = e.best[0]
-        let del = LOW
-        let pairs = x.pairs.view_of()[x.kind[i - 1] * m..x.kind[i - 1] * m + m]
-        for j in 1..=m {
-            let mark = 0u8
-            let del_open = left - first
-            let del_more = del - x.extend
-            if del_more > del_open { del = del_more; mark = mark | DEL_EXT } else { del = del_open }
-            let up = e.best[j]
-            let ins_open = up - first
-            let ins_more = e.ins[j] - x.extend
-            let ins = ins_open
-            if ins_more > ins_open { ins = ins_more; mark = mark | INS_EXT }
-            e.ins[j] = ins
-            let h = diag + pairs[j - 1]
-            let how = DIAG
-            if del > h { h = del; how = DEL }
-            if ins > h { h = ins; how = INS }
-            if x.local && h <= 0 { h = 0; how = STOP }
-            if keep { trace[row + j] = mark | how }
-            diag = up
-            e.best[j] = h
-            left = h
-            if x.local && h > peak.score { peak = Peak { score: h, i, j } }
+impl Edge for Wide {
+    fn first(x: Job) -> Wide {
+        let m = x.t.len()
+        let e = Wide { best: Vec.with_capacity<i32>(m + 1), ins: Vec.filled(m + 1, LOW) }
+        for j in 0..=m { e.best.push(x.side(j)) }
+        e
+    }
+
+    fn twin(e: Wide) -> Wide { Wide { best: e.best.clone(), ins: e.ins.clone() } }
+
+    fn last(e: Wide) -> i32 { e.best[e.best.len() - 1] }
+
+    fn sweep(mut e: Wide, x: Job, from: u64, to: u64, mut peak: Peak, keep: bool, mut trace: Trace) -> bool {
+        let m = x.t.len()
+        let first = x.open + x.extend
+        if keep { trace.start(from, to, m) }
+        for i in from + 1..=to {
+            let row = if keep { trace.row(i) } else { 0 }
+            let diag = e.best[0]
+            e.best[0] = x.side(i)
+            let left = e.best[0]
+            let del = LOW
+            let line = x.row[i - 1].to_u64() * x.kinds
+            let scores = x.scores.view_of()[line..line + x.kinds]
+            for j in 1..=m {
+                let mark = 0u8
+                let del_open = left - first
+                let del_more = del - x.extend
+                if del_more > del_open { del = del_more; mark = mark | DEL_EXT } else { del = del_open }
+                let up = e.best[j]
+                let ins_open = up - first
+                let ins_more = e.ins[j] - x.extend
+                let ins = ins_open
+                if ins_more > ins_open { ins = ins_more; mark = mark | INS_EXT }
+                e.ins[j] = ins
+                let h = diag + scores[x.kind[j - 1].to_u64()]
+                let how = DIAG
+                if del > h { h = del; how = DEL }
+                if ins > h { h = ins; how = INS }
+                if x.local && h <= 0 { h = 0; how = STOP }
+                if keep { trace.marks[row + j * LANES] = mark | how }
+                diag = up
+                e.best[j] = h
+                left = h
+                if x.local && h > peak.score { peak = Peak { score: h, i, j } }
+            }
         }
+        true
     }
 }
 
 /// The way back from the best cell, last step first.
 struct Way { i: u64, j: u64, state: u8, ops: Vec<u8>, same: u64, done: bool }
 
-/// Follows the way back through the rows after `from`, which `trace` holds.
-fn Way.follow(mut w: Way, x: Job, trace: [u8], from: u64) {
-    let width = x.t.len() + 1
-    while !w.done && w.i > from {
-        let cell = trace[(w.i - from - 1) * width + w.j]
+/// Follows the way back through the rows that `trace` holds.
+fn Way.follow(mut w: Way, x: Job, trace: Trace) {
+    while !w.done && w.i > trace.from {
+        let cell = trace.at(x, w.i, w.j)
         if w.state == STOP {
             let how = cell & 3
             if how == STOP { w.done = true }
@@ -204,56 +269,62 @@ fn Way.follow(mut w: Way, x: Job, trace: [u8], from: u64) {
 }
 
 /// Bytes of traceback to hold at once when the sequences are not extremely long.
-const BLOCK: u64 = 16777216
+pub const BLOCK: u64 = 16777216
 
 /// The best alignment. Long sequences are swept twice: once to keep a row now and then, and once backwards in
 /// blocks, each from the row before it, so memory grows with the length and not with its square.
-pub fn align(query: [u8], target: [u8], o: Options) -> Alignment fails { TooBig } { align_in(query, target, o, BLOCK)? }
+pub fn align(query: [u8], target: [u8], o: Options) -> Alignment fails { TooBig } { align_in(query, target, o, BLOCK, mut [])? }
 
-/// The same with at most about `block` bytes of traceback.
-pub fn align_in(query: [u8], target: [u8], o: Options, block: u64) -> Alignment fails { TooBig } {
+/// The same with at most about `block` bytes of traceback, for which `room` is used.
+pub fn align_in(query: [u8], target: [u8], o: Options, block: u64, mut room: Vec<u8>) -> Alignment fails { TooBig } {
     let n = query.len()
     let m = target.len()
     if (n + 1) * (m + 1) > MAX_CELLS { fail TooBig { cells: (n + 1) * (m + 1) } }
     let x = Job.new(query, target, o)
-    let e = Edge { best: Vec.with_capacity<i32>(m + 1), ins: Vec.filled(m + 1, LOW) }
-    e.best.push(0)
-    for j in 1..=m { e.best.push(if x.local { 0 } else { 0 - o.open - o.extend * j.to_i32() }) }
-    // A kept row takes 8 bytes for each of a block's one, so this many rows balance the two.
+    if narrow(x) { if x.solve<Narrow>(block, mut room) is .Some(a) { return a } }
+    // Scores of 32 bits always fit.
+    x.solve<Wide>(block, mut room) ?? Alignment { score: 0, query_from: 0, query_to: 0, target_from: 0, target_to: 0, cigar: "", same: 0, columns: 0, steps: [] }
+}
+
+/// `None` if a score did not fit into the numbers of `E`.
+fn Job.solve<E: Edge + std.Storable>(x: Job, block: u64, mut room: Vec<u8>) -> Option<Alignment> {
+    let n = x.q.len()
+    let m = x.t.len()
+    let e = Edge.first<E>(x)
+    // A kept row takes up to 8 bytes for each of a block's one, so this many rows balance the two.
     let even = std.f64.sqrt(8.0 * n.to_f64()).to_u64() + 1
-    let rows = std.num.max(even, block / (m + 1))
+    let rows = (std.num.max(even, block / (m + 1)) + LANES - 1) / LANES * LANES
     let peak = Peak { score: 0, i: 0, j: 0 }
-    let kept: Vec<Edge> = []
-    let trace: Vec<u8> = []
+    let kept: Vec<E> = []
+    let trace = Trace { marks: std.mem.replace(mut room, []), from: 0, pad: 0, wide: 0 }
     let blocks = std.num.max(1, (n + rows - 1) / rows)
     for b in 0..blocks - 1 {
-        kept.push(e.twin())
-        x.sweep(b * rows, b * rows + rows, mut e, mut peak, false, mut trace)
+        kept.push(Edge.twin<E>(e))
+        if !Edge.sweep<E>(mut e, x, b * rows, b * rows + rows, mut peak, false, mut trace) { return .None }
     }
     // The last block is swept only once.
     let last = (blocks - 1) * rows
-    trace.resize_u8((n - last) * (m + 1), 0)
-    x.sweep(last, n, mut e, mut peak, true, mut trace)
-    if !x.local { peak = Peak { score: e.best[m], i: n, j: m } }
+    if !Edge.sweep<E>(mut e, x, last, n, mut peak, true, mut trace) { return .None }
+    if !x.local { peak = Peak { score: Edge.last<E>(e), i: n, j: m } }
     let w = Way { i: peak.i, j: peak.j, state: STOP, ops: [], same: 0, done: false }
-    w.follow(x, trace, last)
+    w.follow(x, trace)
     let b = blocks - 1
     while b > 0 && !w.done {
         b -= 1
         let edge = try { kept.pop()? } catch { std.NotFound { .. } => break }
         if w.i <= b * rows { continue }
-        trace.resize_u8(rows * (m + 1), 0)
         let unused = peak
-        x.sweep(b * rows, w.i, mut edge, mut unused, true, mut trace)
-        w.follow(x, trace, b * rows)
+        let _ = Edge.sweep<E>(mut edge, x, b * rows, w.i, mut unused, true, mut trace)
+        w.follow(x, trace)
     }
+    room = std.mem.replace(mut trace.marks, [])
     // What is left of the target before the first row of a global alignment.
     if !x.local { while w.j > 0 { w.ops.push('D'); w.j -= 1 } }
     w.ops.reverse()
-    Alignment {
+    .Some(Alignment {
         score: peak.score, query_from: w.i, query_to: peak.i, target_from: w.j, target_to: peak.j,
         cigar: run_lengths(w.ops), same: w.same, columns: w.ops.len(), steps: w.ops,
-    }
+    })
 }
 
 /// Runs of gaps, however long each one is.

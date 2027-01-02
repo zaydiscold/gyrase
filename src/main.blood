@@ -236,8 +236,46 @@ fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
     table.ranking().print(a.top, mut out)?
 }
 
+/// Letters of targets that are read before they are aligned together.
+const TARGETS: u64 = 1048576
+/// Traceback that each thread may hold when several work at once.
+const SHARE: u64 = 1048576
+
+/// The line of each target, or how large it is when it is too large.
+fn lines(q: gyrase.fastx.Record, targets: [gyrase.fastx.Record], o: gyrase.align.Options) -> Vec<std.Result<std.bytes.Bytes, gyrase.align.TooBig>> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let crew = gyrase.search.crew(gyrase.command.threads(0), targets.len())
+    let block = if crew.len() > 1 { SHARE } else { gyrase.align.BLOCK }
+    let parts = std.tasks.par_map_dynamic(crew, 1) { _ =>
+        let mine: Vec<(u64, std.Result<std.bytes.Bytes, gyrase.align.TooBig>)> = []
+        let room: Vec<u8> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= targets.len() { break }
+            mine.push((i, try line(q, targets[i], o, block, mut room)))
+        }
+        mine
+    }
+    let out: Vec<std.Result<std.bytes.Bytes, gyrase.align.TooBig>> = []
+    for _ in targets { out.push(.Ok(std.bytes.Bytes.new())) }
+    for part in mut parts { for (i, text) in mut part { out[i] = std.mem.replace(mut text, .Ok(std.bytes.Bytes.new())) } }
+    out
+}
+
+fn line(q: gyrase.fastx.Record, t: gyrase.fastx.Record, o: gyrase.align.Options, block: u64, mut room: Vec<u8>) -> std.bytes.Bytes fails { gyrase.align.TooBig } {
+    let r = gyrase.align.align_in(q.seq, t.seq, o, block, mut room)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(q.id())
+    out.push_byte('\t')
+    out.push_bytes(t.id())
+    out.push_byte('\t')
+    out.push_i64(r.score.to_i64())
+    out.push_str("\t${gyrase.command.percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
+    out
+}
+
 fn align(a: AlignArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.align.TooBig, gyrase.command.Refused } {
     let qin = gyrase.stream.Input.open(a.query)?
     defer qin.close()
@@ -247,25 +285,44 @@ fn align(a: AlignArgs, mut out: std.bytes.Bytes)
     let tin = gyrase.stream.Input.open(a.target)?
     defer tin.close()
     let targets = gyrase.stream.Reader.new(tin, a.target)?
-    let t = gyrase.fastx.Record.new()
+    let mode: gyrase.align.Mode = if a.global { .Global } else { .Local }
+    let o = if a.dna {
+        gyrase.align.Options { mode, scoring: .Dna { same: 2, differ: -3 }, open: 5, extend: 2 }
+    } else {
+        gyrase.align.Options { mode, scoring: .Blosum62, open: 11, extend: 1 }
+    }
     out.push_str("query\ttarget\tscore\tidentity(%)\tq_start\tq_end\tt_start\tt_end\tcigar\n")
-    while targets.next(tin, mut t)? {
-        let mode: gyrase.align.Mode = if a.global { .Global } else { .Local }
-        let o = if a.dna {
-            gyrase.align.Options { mode, scoring: .Dna { same: 2, differ: -3 }, open: 5, extend: 2 }
-        } else {
-            gyrase.align.Options { mode, scoring: .Blosum62, open: 11, extend: 1 }
+    let more = true
+    while more {
+        let batch: Vec<gyrase.fastx.Record> = []
+        let letters = 0u64
+        // What is wrong with a later record is told after the records before it are done.
+        let trouble: Option<ReadError> = .None
+        while more && letters < TARGETS && batch.len() < 16384 {
+            let t = gyrase.fastx.Record.new()
+            more = try { targets.next(tin, mut t)? } catch {
+                gyrase.stream.Broken { path, why } => { trouble = .Some(.Damaged { path, why }); false },
+                std.sys.IoError { kind, path } => { trouble = .Some(.Failed { kind, path }); false },
+            }
+            if more { letters += t.seq.len(); batch.push(move t) }
         }
-        let r = gyrase.align.align(q.seq, t.seq, o)?
-        out.push_bytes(q.id())
-        out.push_byte('\t')
-        out.push_bytes(t.id())
-        out.push_byte('\t')
-        out.push_i64(r.score.to_i64())
-        out.push_str("\t${gyrase.command.percent(r.same, r.columns)}\t${r.query_from}\t${r.query_to}\t${r.target_from}\t${r.target_to}\t${r.cigar}\n")
-        if !gyrase.command.flush(mut out)? { return }
+        for made in lines(q, batch, o) {
+            match made {
+                .Ok(text) => out.push_bytes(text),
+                .Err(e) => fail gyrase.align.TooBig { cells: e.cells },
+            }
+            if !gyrase.command.flush(mut out)? { return }
+        }
+        if trouble is .Some(t) {
+            match t {
+                .Damaged { path, why } => fail gyrase.stream.Broken { path: path.clone(), why: why.clone() },
+                .Failed { kind, path } => fail std.sys.IoError { kind, path: path.clone() },
+            }
+        }
     }
 }
+
+enum ReadError { Damaged { path: str, why: str }, Failed { kind: std.sys.IoKind, path: str } }
 
 fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio }

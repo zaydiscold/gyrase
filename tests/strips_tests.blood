@@ -1,0 +1,61 @@
+namespace gyrase.align
+
+fn same(a: Option<Alignment>, b: Option<Alignment>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    x.score == y.score && x.cigar == y.cigar && x.same == y.same && x.columns == y.columns && x.steps == y.steps
+        && x.query_from == y.query_from && x.query_to == y.query_to && x.target_from == y.target_from && x.target_to == y.target_to
+}
+
+fn letters(mut random: std.Tape, n: u64, kinds: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(kinds[random.pick(kinds.len())]) }
+    v
+}
+
+// Few kinds of letters and cheap gaps make many cells equal, so a tie that is broken another way shows.
+test "eight rows at a time give the path that a cell at a time gives" (seed: u64, mut random: std.Tape) {
+    for _ in 0..12u64 {
+        let protein = random.pick(2) == 0
+        let kinds: [u8] = match random.pick(4) { 0 => b"AC", 1 => b"ACGTacgtN", 2 => b"WCHKRALxj*-", _ => b"ARNDCQEGHILKMFPSTWYV" }
+        let n = random.pick(40)
+        let q = letters(mut random, n, kinds)
+        let t: Vec<u8> = []
+        if random.pick(3) == 0 { let m = random.pick(40); t = letters(mut random, m, kinds) } else {
+            for c in q { match random.pick(9) { 0 => {}, 1 => { for _ in 0..random.pick(5) + 1 { t.push(kinds[random.pick(kinds.len())]) } }, _ => t.push(c) } }
+        }
+        let scoring: Scoring = if protein { .Blosum62 } else { .Dna { same: random.pick(3).to_i32() + 1, differ: 0 - random.pick(4).to_i32() } }
+        for mode in [Mode.Global, Mode.Local] {
+            let o = Options { mode, scoring, open: random.pick(12).to_i32(), extend: random.pick(4).to_i32() + 1 }
+            let x = Job.new(q, t, o)
+            assert narrow(x)
+            for block in [0u64, 64, BLOCK] { assert same(x.solve<Narrow>(block, mut []), x.solve<Wide>(block, mut [])) }
+        }
+    }
+}
+
+test "scores that outgrow 16 bits are noticed" {
+    let q = Vec.filled<u8>(3100, 'W')
+    let x = Job.new(q, q, PROTEIN)
+    assert x.solve<Narrow>(BLOCK, mut []) is .None
+    let a = align(q, q, PROTEIN)?
+    assert a.score == 34100 && a.cigar == "3100="
+    // 2,978 pairs of W are worth 32,758, which fits, and the next one does not.
+    let most = Vec.filled<u8>(2978, 'W')
+    let y = Job.new(most, q, PROTEIN)
+    let .Some(b) = y.solve<Narrow>(BLOCK, mut []) else { assert false; return }
+    assert b.score == 32758 && b.cigar == "2978=" && b.target_from == 0
+    let global = Options { mode: .Global, scoring: .Blosum62, open: 11, extend: 1 }
+    assert !narrow(Job.new(q, q, global)) && align(q, q, global)?.score == 34100
+}
+
+test "the best cell is found past the place where columns are counted anew" {
+    let t: Vec<u8> = []
+    for _ in 0..40000u64 { t.push('G') }
+    for c in b"ACTACTACT" { t.push(c) }
+    for _ in 0..20000u64 { t.push('G') }
+    for c in b"ACTACTACT" { t.push(c) }
+    let o = Options { mode: .Local, scoring: .Dna { same: 2, differ: -3 }, open: 5, extend: 2 }
+    let a = align(b"CCCACTACTACT", t, o)?
+    assert a.score == 18 && a.target_from == 40000 && a.query_from == 3
+}

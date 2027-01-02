@@ -59,8 +59,9 @@ test "the path is worth its score, whatever the block size" (seed: u64, mut rand
         let whole = gyrase.align.align(query, target, o)?
         assert worth(query, target, whole, o) == whole.score
         if mode == .Global { assert whole.query_from == 0 && whole.query_to == query.len() && whole.target_from == 0 && whole.target_to == target.len() }
+        let room: Vec<u8> = []
         for block in [0u64, 100, 1000] {
-            let parts = gyrase.align.align_in(query, target, o, block)?
+            let parts = gyrase.align.align_in(query, target, o, block, mut room)?
             assert parts.score == whole.score && parts.cigar == whole.cigar
             assert parts.query_from == whole.query_from && parts.target_from == whole.target_from
             assert parts.query_to == whole.query_to && parts.target_to == whole.target_to
@@ -74,7 +75,7 @@ test "a gap that crosses many blocks is opened once" {
     for _ in 0..36u64 { query.push('H') }
     let target = b"WWWWWWWWHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH"
     let o = gyrase.align.Options { mode: .Global, scoring: .Blosum62, open: 11, extend: 1 }
-    let a = gyrase.align.align_in(query, target, o, 0)?
+    let a = gyrase.align.align_in(query, target, o, 0, mut [])?
     assert a.cigar == "8=200I36=" && a.gaps() == 1
     assert a.score == 88 + 288 - 211
 }

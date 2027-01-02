@@ -1,0 +1,227 @@
+/// The sweep of [[gyrase.align]] with eight rows at a time, in numbers of 16 bits.
+///
+/// Row `r` of a strip is `r` columns behind the first one. So each row finds what it needs from the row above, and from
+/// its own last cell, in the step before, and the eight cells of a step do not depend on each other. Every cell gets
+/// the value and the mark that it would get alone.
+namespace gyrase.align
+
+/// The last row, with room for the columns that the rows of a strip run past the end of the target.
+struct Narrow { best: Vec<i16>, ins: Vec<i16>, last: u64 }
+
+/// Lower than any score that can occur, and never wraps because all arithmetic saturates.
+const BOTTOM: i16 = -32768
+/// The score of a letter with nothing.
+const NOTHING: i16 = -1000
+
+/// Whether 16 bits will do. A local score that outgrows them is noticed on the way. A global one is at least that of
+/// two gaps, and at most that of a match in every column.
+fn narrow(x: Job) -> bool {
+    if x.open < 0 || x.extend < 0 || x.open > 1000 || x.extend > 1000 || x.top > 100 { return false }
+    if x.open + x.extend == 0 { return false }
+    if x.local { return true }
+    let (n, m) = (x.q.len(), x.t.len())
+    n < 30000 && m < 30000 && x.top.to_u64() * std.num.min(n, m) < 30000 && x.extend.to_u64() * (n + m + 2) + 3 * x.open.to_u64() < 30000
+}
+
+/// Steps between two looks at where the best cells are, so that a column fits into 16 bits.
+const STRETCH: u64 = 16384
+
+@inline
+fn pick(m: simd<bool, 8>, a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.select(m, a, b) }
+
+/// Each lane moved one further, with `first` in lane 0.
+@inline
+fn shift(first: simd<i16, 8>, v: simd<i16, 8>) -> simd<i16, 8> {
+    std.simd.i16x8.from_u8_bits(std.simd.u8x16.alignr(std.simd.i16x8.to_u8_bits(first), std.simd.i16x8.to_u8_bits(v), 14))
+}
+
+/// Eight cells, one of each row, and what the next eight need from them.
+struct Front {
+    h: simd<i16, 8>, del: simd<i16, 8>, ins: simd<i16, 8>, diag: simd<i16, 8>,
+    /// The best cell of each row so far, and the step since the last count at which it came.
+    high: simd<i16, 8>, place: simd<i16, 8>, now: simd<i16, 8>,
+    /// Scores of earlier letters. Row r wants the letter of r steps ago, and each stage lets half of the rows wait.
+    s1: simd<i16, 8>, p1: simd<i16, 8>, p2: simd<i16, 8>, q1: simd<i16, 8>, q2: simd<i16, 8>, q3: simd<i16, 8>, q4: simd<i16, 8>,
+}
+
+/// What stays the same in a strip.
+@derive(Copy)
+struct Rules { first: simd<i16, 8>, more: simd<i16, 8>, floor: simd<i16, 8>, work: simd<bool, 8> }
+
+/// Whether marks are wanted, and whether rows outside `work` hand on the row above them.
+@derive(Copy)
+struct Asked { marks: bool, idle: bool }
+
+/// One step. `best` and `gap` are the cells above the first row. Returns how the cells were reached.
+@inline
+fn Front.step(mut f: Front, r: Rules, s0: simd<i16, 8>, best: i16, gap: i16, a: Asked) -> simd<i16, 8> {
+    let odd = std.simd.boolx8.from_array([false, true, false, true, false, true, false, true])
+    let pairs = std.simd.boolx8.from_array([false, false, true, true, false, false, true, true])
+    let half = std.simd.boolx8.from_array([false, false, false, false, true, true, true, true])
+    let zero = std.simd.i16x8.splat(0)
+    let p0 = pick(odd, f.s1, s0)
+    let q0 = pick(pairs, f.p2, p0)
+    let score = pick(half, f.q4, q0)
+    f.s1 = s0
+    f.p2 = f.p1
+    f.p1 = p0
+    f.q4 = f.q3
+    f.q3 = f.q2
+    f.q2 = f.q1
+    f.q1 = q0
+    let up = shift(std.simd.i16x8.splat(best), f.h)
+    let above = shift(std.simd.i16x8.splat(gap), f.ins)
+    let del_open = std.simd.i16x8.sat_sub(f.h, r.first)
+    let del_long = std.simd.i16x8.sat_sub(f.del, r.more)
+    let ins_open = std.simd.i16x8.sat_sub(up, r.first)
+    let ins_long = std.simd.i16x8.sat_sub(above, r.more)
+    let del = std.simd.i16x8.max(del_open, del_long)
+    let ins = std.simd.i16x8.max(ins_open, ins_long)
+    let pair = std.simd.i16x8.sat_add(f.diag, score)
+    let some = std.simd.i16x8.max(pair, del)
+    let sum = std.simd.i16x8.max(some, ins)
+    let mark = zero
+    if a.marks {
+        let how = pick(ins > some, std.simd.i16x8.splat(INS.to_i16()), pick(del > pair, std.simd.i16x8.splat(DEL.to_i16()), std.simd.i16x8.splat(DIAG.to_i16())))
+        mark = pick(sum > r.floor, how, zero) | pick(del_long > del_open, std.simd.i16x8.splat(DEL_EXT.to_i16()), zero)
+            | pick(ins_long > ins_open, std.simd.i16x8.splat(INS_EXT.to_i16()), zero)
+    }
+    f.h = std.simd.i16x8.max(sum, r.floor)
+    f.del = del
+    f.ins = ins
+    if a.idle { f.h = pick(r.work, f.h, up); f.ins = pick(r.work, ins, above) }
+    f.diag = up
+    f.now = std.simd.i16x8.wrapping_add(f.now, std.simd.i16x8.splat(1))
+    f.place = pick(f.h > f.high, f.now, f.place)
+    f.high = std.simd.i16x8.max(f.high, f.h)
+    mark
+}
+
+/// A step for each letter of `kinds`, with all eight rows inside the target. `best` and `gaps` start at the cell that
+/// the last row writes, seven columns behind the one that the first row reads, and `marks` at those of the first step.
+@inline
+fn Front.inside(mut f: Front, r: Rules, kinds: [u8], scores: [i16], mut best: [i16], mut gaps: [i16], mut marks: [u8], a: Asked) {
+    let low = std.simd.u8x16.from_array(b"\0\x02\x04\x06\x08\x0a\x0c\x0e\xff\xff\xff\xff\xff\xff\xff\xff")
+    let n = kinds.len()
+    if best.len() != n + 7 || gaps.len() != n + 7 || (a.marks && marks.len() != n * 8 + 8) { return }
+    let g = f.clone()
+    for k in 0..n {
+        let s0 = std.simd.i16x8.load_slice(scores, kinds[k].to_u64() * LANES)
+        let mark = g.step(r, s0, best[k + 7], gaps[k + 7], a)
+        best[k] = std.simd.i16x8.lane(g.h, 7)
+        gaps[k] = std.simd.i16x8.lane(g.ins, 7)
+        if a.marks { std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.i16x8.to_u8_bits(mark), low), mut marks, k * 8) }
+    }
+    f = move g
+}
+
+// What is asked for is known here, so the loops ask nothing.
+fn Front.marked(mut f: Front, r: Rules, kinds: [u8], scores: [i16], mut best: [i16], mut gaps: [i16], mut marks: [u8]) { f.inside(r, kinds, scores, mut best, mut gaps, mut marks, Asked { marks: true, idle: false }) }
+fn Front.marked_idle(mut f: Front, r: Rules, kinds: [u8], scores: [i16], mut best: [i16], mut gaps: [i16], mut marks: [u8]) { f.inside(r, kinds, scores, mut best, mut gaps, mut marks, Asked { marks: true, idle: true }) }
+fn Front.plain(mut f: Front, r: Rules, kinds: [u8], scores: [i16], mut best: [i16], mut gaps: [i16], mut marks: [u8]) { f.inside(r, kinds, scores, mut best, mut gaps, mut marks, Asked { marks: false, idle: false }) }
+fn Front.plain_idle(mut f: Front, r: Rules, kinds: [u8], scores: [i16], mut best: [i16], mut gaps: [i16], mut marks: [u8]) { f.inside(r, kinds, scores, mut best, mut gaps, mut marks, Asked { marks: false, idle: true }) }
+
+impl Edge for Narrow {
+    fn first(x: Job) -> Narrow {
+        let m = x.t.len()
+        let e = Narrow { best: Vec.filled(m + 2 * LANES, 0i16), ins: Vec.filled(m + 2 * LANES, BOTTOM), last: m }
+        for j in 0..=m { e.best[j] = x.side(j).to_i16() }
+        e
+    }
+
+    fn twin(e: Narrow) -> Narrow { Narrow { best: e.best.clone(), ins: e.ins.clone(), last: e.last } }
+
+    fn last(e: Narrow) -> i32 { e.best[e.last].to_i32() }
+
+    fn sweep(mut e: Narrow, x: Job, from: u64, to: u64, mut peak: Peak, keep: bool, mut trace: Trace) -> bool {
+        let m = x.t.len()
+        if keep { trace.start(from, to, m) }
+        if m == 0 { e.best[0] = x.side(to).to_i16(); return true }
+        let pad = (LANES - (to - from) % LANES) % LANES
+        let bottom = std.simd.i16x8.splat(BOTTOM)
+        let zero = std.simd.i16x8.splat(0)
+        // Nothing is lower than the bottom, so in a global alignment the floor does nothing.
+        let rules = Rules { first: std.simd.i16x8.splat((x.open + x.extend).to_i16()), more: std.simd.i16x8.splat(x.extend.to_i16()),
+            floor: if x.local { zero } else { bottom }, work: std.simd.boolx8.splat(true) }
+        // For each letter of the target, its scores with the eight rows. One more for no letter at all.
+        let none = x.kinds * LANES
+        let scores = Vec.filled(none + LANES, NOTHING)
+        let low = std.simd.u8x16.from_array(b"\0\x02\x04\x06\x08\x0a\x0c\x0e\xff\xff\xff\xff\xff\xff\xff\xff")
+        let at = from
+        let base = 0u64
+        while at < to {
+            // Rows at the top that only hand on the row above them.
+            let idle = if at == from { pad } else { 0 }
+            let sides: [i16; 8] = [e.best[0]; 8]
+            let works: [bool; 8] = [false; 8]
+            for r in idle..LANES {
+                let i = at + r - idle
+                sides[r] = x.side(i + 1).to_i16()
+                works[r] = true
+                let line = x.scores.view_of()[x.row[i].to_u64() * x.kinds..(x.row[i].to_u64() + 1) * x.kinds]
+                for k in 0..line.len() { scores[k * LANES + r] = line[k].to_i16() }
+            }
+            rules.work = std.simd.boolx8.from_array(works)
+            let side = std.simd.i16x8.from_array(sides)
+            let nothing = std.simd.i16x8.splat(NOTHING)
+            let f = Front { h: side, del: bottom, ins: bottom, diag: std.simd.i16x8.splat(e.best[0]), high: std.simd.i16x8.splat(peak.score.to_i16()), place: zero, now: zero,
+                s1: nothing, p1: nothing, p2: nothing, q1: nothing, q2: nothing, q3: nothing, q4: nothing }
+            let started = 0u64
+            let lasts: [u64; 8] = [0; 8]
+            let steps = m + LANES - 1
+            let s = 1u64
+            while s <= steps {
+                if s >= LANES && s <= m {
+                    let end = std.num.min(m, started + STRETCH)
+                    let n = end + 1 - s
+                    let kinds = x.kind.view_of()[s - 1..end]
+                    let best = e.best.slice_mut(s - 7, end + 1)
+                    let gaps = e.ins.slice_mut(s - 7, end + 1)
+                    let marks = if keep { trace.marks.slice_mut(base + s * LANES, base + (end + 2) * LANES) } else { trace.marks.slice_mut(0, 0) }
+                    if keep {
+                        if idle == 0 { f.marked(rules, kinds, scores, mut best, mut gaps, mut marks) } else { f.marked_idle(rules, kinds, scores, mut best, mut gaps, mut marks) }
+                    } else if idle == 0 { f.plain(rules, kinds, scores, mut best, mut gaps, mut marks) } else { f.plain_idle(rules, kinds, scores, mut best, mut gaps, mut marks) }
+                    s += n
+                } else {
+                    // The first rows have not all reached the target yet, or the last ones have left it.
+                    let s0 = std.simd.i16x8.load_slice(scores, if s <= m { x.kind[s - 1].to_u64() * LANES } else { none })
+                    let high = f.high
+                    let place = f.place
+                    let mark = f.step(rules, s0, e.best[s], e.ins[s], Asked { marks: true, idle: true })
+                    if keep { std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.i16x8.to_u8_bits(mark), low), mut trace.marks, base + s * LANES) }
+                    if s < LANES {
+                        let reached: [bool; 8] = [false; 8]
+                        for r in 0..s { reached[r] = true }
+                        let on = std.simd.boolx8.from_array(reached)
+                        f.h = pick(on, f.h, side)
+                        f.del = pick(on, f.del, bottom)
+                        f.high = pick(on, f.high, high)
+                        f.place = pick(on, f.place, place)
+                    } else {
+                        e.best[s - 7] = std.simd.i16x8.lane(f.h, 7)
+                        e.ins[s - 7] = std.simd.i16x8.lane(f.ins, 7)
+                    }
+                    s += 1
+                }
+                if s - 1 - started >= STRETCH || s > steps {
+                    let found = std.simd.i16x8.to_array(f.place)
+                    for r in 0..LANES { if found[r] > 0 { lasts[r] = started + found[r].to_u64() } }
+                    f.place = zero
+                    f.now = zero
+                    started = s - 1
+                }
+            }
+            e.best[0] = sides[7]
+            if x.local {
+                let all = std.simd.i16x8.to_array(f.high)
+                for r in idle..LANES {
+                    if all[r] == 32767 { return false }
+                    if all[r].to_i32() > peak.score { peak = Peak { score: all[r].to_i32(), i: at + r - idle + 1, j: lasts[r] - r } }
+                }
+            }
+            at += LANES - idle
+            base += trace.wide
+        }
+        true
+    }
+}
