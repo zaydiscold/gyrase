@@ -47,3 +47,100 @@ test "filter uses the exact fraction before formatting" {
     assert gyrase.pairs.threshold("90")? == 90000000
     assert gyrase.pairs.threshold("99.999999")? == 99999999
 }
+
+/// `of` with about one letter in `rare` changed, left out or doubled, and maybe without its ends.
+fn relative(of: [u8], mut random: std.Tape, rare: u64, kinds: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in (if random.pick(3) == 0 { random.pick(4) } else { 0 })..of.len() {
+        match random.pick(rare * 3) { 0 => out.push(kinds[random.pick(kinds.len())]), 1 => {}, 2 => { out.push(of[i]); out.push(of[i]) }, _ => out.push(of[i]) }
+    }
+    if out.is_empty() { out.push(kinds[0]) }
+    out
+}
+
+// The cutoff is the very identity of the pair, so it passes by nothing, and every letter that the bound claims too
+// much would lose it.
+test "a pair that reaches the cutoff is never ruled out beforehand" (seed: u64, mut random: std.Tape) {
+    let full = 100000000u64
+    let work: Vec<([gyrase.pairs.Sequence; 2], bool)> = []
+    for _ in 0..40u64 {
+        let dna = random.pick(2) == 0
+        let kinds: [u8] = if dna { b"ACGTN" } else { b"ARNDCQEGHILKMFPSTWYVBJU" }
+        let a: Vec<u8> = []
+        for _ in 0..random.pick(if random.pick(4) == 0 { 400 } else { 60 }) + 1 { a.push(kinds[random.pick(if random.pick(3) == 0 { 2 } else { kinds.len() })]) }
+        let rare = [2u64, 5, 12, 40][random.pick(4)]
+        let b = relative(a, mut random, rare, kinds)
+        let seqs = [seq(a, dna)?, seq(b, dna)?]
+        if a.len() > b.len() { seqs = [seq(b, dna)?, seq(a, dna)?] }
+        work.push((seqs, dna))
+    }
+    // On real threads, because the memory of a test without them is small.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fine = std.tasks.par_map(work) { job =>
+            let seqs: [gyrase.pairs.Sequence] = job.0
+            let kept = true
+            let hits: Vec<gyrase.pairs.Hit> = []
+            gyrase.pairs.batch(seqs, 0, [1], gyrase.pairs.table(job.1), mut hits)
+            let (n, m) = (seqs[0].codes.len(), seqs[1].codes.len())
+            for less in [0u64, 1, 1000000] {
+                let cutoff = (hits[0].counts.same.to_u64() * full / hits[0].counts.columns(n + m)).saturating_sub(less)
+                kept = kept && gyrase.pairs.Sketches.new(seqs, cutoff, job.1).possible(0, n, 1, m)
+            }
+            kept
+        }
+        assert !fine.contains(false)
+    }
+}
+
+test "pairs that only look like proteins of the same make are ruled out at 80 and 90 percent" {
+    // The second is the first backwards, so the letters alone say nothing.
+    let a: Vec<u8> = []
+    let x = 5u64
+    for _ in 0..300u64 { x = (x * 48271) % 2147483647; a.push(gyrase.align.ALPHABET[x / 1000 % 20]) }
+    let b: Vec<u8> = []
+    for i in 0..300u64 { b.push(a[299 - i]) }
+    let seqs = [seq(a, false)?, seq(b, false)?, seq(a[0..150], false)?]
+    for percent in [80u64, 90] {
+        let s = gyrase.pairs.Sketches.new(seqs, percent * 1000000, false)
+        assert !s.possible(0, 300, 1, 300) && !s.possible(0, 300, 2, 150) && s.possible(0, 300, 0, 300)
+    }
+}
+
+/// Everything that `all-pairs` prints.
+fn printed(file: [u8], dna: bool, at_least: str, threads: u64) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
+    std.sys.Fs.write("/p.fa", file.to_vec())?
+    let out = std.bytes.Bytes.new()
+    gyrase.pairs.run(gyrase.pairs.Args { dna, matrix: false, at_least: at_least.clone(), threads, file: "/p.fa" }, mut out)?
+    out.into_str_lossy()
+}
+
+test "--at-least leaves out pairs and changes nothing else" (seed: u64, mut random: std.Tape) {
+    let dna = random.pick(2) == 0
+    let kinds: [u8] = if dna { b"ACGT" } else { b"ARNDCQEGHILKMFPSTWYV" }
+    let all: Vec<Vec<u8>> = []
+    let file = std.bytes.Bytes.new()
+    for i in 0..40u64 {
+        let s: Vec<u8> = []
+        if i % 5 == 0 { for _ in 0..random.pick(90) + 1 { s.push(kinds[random.pick(kinds.len())]) } } else {
+            let rare = [3u64, 10, 30][random.pick(3)]
+            s = relative(all[i / 5 * 5], mut random, rare, kinds)
+        }
+        file.push_str(">s$i\n")
+        file.push_bytes(s)
+        file.push_byte('\n')
+        all.push(s)
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let every = printed(file, dna, "0", 2)?
+        for least in [60u64, 80, 90, 97] {
+            let want = ""
+            for line in every.lines() {
+                let cells = line.split("\t")
+                if cells[0] == "query" || std.num.parse_u64(cells[3])? * 100 >= least * std.num.parse_u64(cells[4])? { want.push(line); want.push("\n") }
+            }
+            assert printed(file, dna, "$least", 3)? == want
+        }
+    }
+}

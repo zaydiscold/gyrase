@@ -258,6 +258,97 @@ pub fn batch(seqs: [Sequence], qi: u64, ids: [u64], scores: [i16], mut out: Vec<
     }
 }
 
+/// Bytes for [[Words]] of all sequences together.
+const ROOM: u64 = 67108864
+/// Sequences that one thread compares with another one before it takes the next job.
+const STRETCH: u64 = 1024
+
+/// What can be told about a pair before it is aligned: how often each letter occurs in each sequence, and how often
+/// each word of `size` letters. Words share `bins` counters, which are left out (0) when they cannot help.
+///
+/// Of an alignment with an identity of at least `cutoff`, let `same` be the identical columns and `columns` all of
+/// them. Both sequences are in it from end to end, so there are at least as many columns as letters in the longer one,
+/// and `same` is at most what the letters that both have allow, `common`.
+///
+/// 1. `cutoff * longer <= cutoff * columns <= 100 * same <= 100 * common`.
+/// 2. Of the columns, at most `other = common * (100 - cutoff) / cutoff` are not identical. Each of them breaks at most
+///    `size` words of the longer sequence, which has `longer - size + 1`. All the others are in the shorter one too.
+///
+/// A pair that fails one of the two would not be printed. Both are in whole numbers, and the printed percentage is
+/// rounded only after the same exact comparison. Words that share a counter can only look more alike than they are.
+pub struct Sketches { cutoff: u64, size: u64, bins: u64, letters: Vec<u32>, words: Vec<u8>, full: Vec<bool> }
+
+/// Counters for the 27 kinds of letters, and one more so that vectors fit.
+const KINDS: u64 = 28
+
+pub fn Sketches.new(seqs: [Sequence], cutoff: u64, dna: bool) -> Sketches {
+    let (size, kinds) = if dna { (6u64, 4u64) } else { (3u64, 20u64) }
+    let s = Sketches { cutoff, size, bins: 0, letters: [], words: [], full: [] }
+    if cutoff == 0 || seqs.is_empty() { return s }
+    let total = 0u64
+    for q in seqs {
+        let n: [u32; 28] = [0; 28]
+        for c in q.codes { n[c.to_u64()] += 1 }
+        for x in n { s.letters.push(x) }
+        total += q.codes.len()
+    }
+    // With fewer identical columns than this, each word could be broken.
+    if cutoff * (size + 1) <= FULL * size { return s }
+    let bins = 64u64
+    while bins < 4096 && bins < total / seqs.len() * 3 { bins *= 2 }
+    while bins * seqs.len() > ROOM { bins /= 2 }
+    if bins < 64 { return s }
+    s.bins = bins
+    s.words = Vec.zeroed_u8(bins * seqs.len())
+    for i in 0..seqs.len() {
+        let codes = seqs[i].codes.view_of()
+        let base = i * bins
+        let full = for j in size..=codes.len() {
+            // The word as a number with a digit for each common letter. The rare ones only make words share counters.
+            let word = 0u64
+            for c in codes[j - size..j] { word = word * kinds + c.to_u64() }
+            let at = base + word % bins
+            if s.words[at] == 255 { break true }
+            s.words[at] += 1
+        } else { false }
+        s.full.push(full)
+    }
+    s
+}
+
+/// False when the identity of `a` and `b`, with `n` and `m` letters, is under the cutoff for sure.
+pub fn Sketches.possible(s: Sketches, a: u64, n: u64, b: u64, m: u64) -> bool {
+    if s.cutoff == 0 { return true }
+    let longer = std.num.max(n, m)
+    let sum = std.simd.u32x4.splat(0)
+    let x = s.letters.view_of()[a * KINDS..a * KINDS + KINDS]
+    let y = s.letters.view_of()[b * KINDS..b * KINDS + KINDS]
+    let k = 0u64
+    while k < KINDS {
+        sum = std.simd.u32x4.wrapping_add(sum, std.simd.u32x4.min(std.simd.u32x4.load_slice(x, k), std.simd.u32x4.load_slice(y, k)))
+        k += 4
+    }
+    let common = std.simd.u32x4.reduce_add(sum).to_u64()
+    if common * FULL < s.cutoff * longer { return false }
+    if s.bins == 0 || s.full[a] || s.full[b] { return true }
+    let u = s.words.view_of()[a * s.bins..a * s.bins + s.bins]
+    let v = s.words.view_of()[b * s.bins..b * s.bins + s.bins]
+    let one = std.simd.u8x16.splat(1)
+    let both = std.simd.u32x4.splat(0)
+    k = 0
+    while k < u.len() {
+        both = std.simd.u8x16.udot(both, std.simd.u8x16.min(std.simd.u8x16.load(u, k), std.simd.u8x16.load(v, k)), one)
+        k += 16
+    }
+    let other = common * (FULL - s.cutoff) / s.cutoff
+    std.simd.u32x4.reduce_add(both).to_u64() + other * s.size + s.size - 1 >= longer
+}
+
+/// Whether the identity reaches the cutoff. This is what decides, before any rounding.
+fn reaches(h: Hit, seqs: [Sequence], cutoff: u64) -> bool {
+    h.counts.same.to_u64() * FULL >= cutoff * h.counts.columns(seqs[h.q].codes.len() + seqs[h.t].codes.len())
+}
+
 const SCALE: u64 = 1000000
 const FULL: u64 = 100000000
 
@@ -342,13 +433,14 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
         if x == y { i.cmp(j) } else { x.cmp(y) }
     }
     if a.matrix && n > 30000 { fail gyrase.command.Refused { why: "--matrix takes at most 30,000 sequences" } }
+    let sketches = Sketches.new(seqs, cutoff, a.dna)
     let size = if a.matrix { n * (n + 1) / 2 } else { 0 }
     let matrix = Vec.filled<u32>(size, 0)
     if !a.matrix { out.push_str("query\ttarget\tscore\tidentical\tcolumns\tidentity(%)\n") }
     let workers = if a.threads == 0 { 256u64 } else { std.num.min(a.threads, 256) }
     let first = 0u64
     while first < n {
-        let end = std.num.min(n, first + std.num.clamp(250000u64 / n, 1, 128))
+        let end = std.num.min(n, first + std.num.clamp(if cutoff == 0 { 250000u64 } else { 2000000 } / n, 1, 128))
         let jobs: Vec<(u64, u64, u64)> = []
         for i in first..end {
             let q = order[i]
@@ -356,7 +448,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
             let cap = seqs[q].codes.len() * FULL
             while j < n && cutoff * seqs[order[j]].codes.len() <= cap {
                 let start = j
-                while j < n && j < start + 8 && cutoff * seqs[order[j]].codes.len() <= cap { j += 1 }
+                while j < n && j < start + (if cutoff == 0 { 8u64 } else { STRETCH }) && cutoff * seqs[order[j]].codes.len() <= cap { j += 1 }
                 jobs.push((q, start, j))
             }
         }
@@ -365,11 +457,23 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
         for k in 0..std.num.min(workers, jobs.len()) { crew.push(k) }
         let groups = std.tasks.par_map_dynamic(crew, 1) { _ =>
             let mine: Vec<Hit> = []
+            let some: Vec<u64> = []
+            let fresh: Vec<Hit> = []
             loop {
                 let job = next.fetch_add(1, .Relaxed)
                 if job >= jobs.len() { break }
                 let (q, start, stop) = jobs[job]
-                batch(seqs, q, order.view_of()[start..stop], scores, mut mine)
+                some.clear()
+                for k in start..stop {
+                    let t = order[k]
+                    if sketches.possible(q, seqs[q].codes.len(), t, seqs[t].codes.len()) { some.push(t) }
+                    if some.len() == 8 || (k + 1 == stop && !some.is_empty()) {
+                        batch(seqs, q, some, scores, mut fresh)
+                        some.clear()
+                    }
+                }
+                for hit in fresh { if reaches(hit, seqs, cutoff) { mine.push(hit) } }
+                fresh.clear()
             }
             mine
         }
@@ -381,9 +485,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
             let j = hit.t
             let c = hit.counts
             let cols = c.columns(seqs[i].codes.len() + seqs[j].codes.len())
-            let num = c.same.to_u64() * FULL
-            if num < cutoff * cols { continue }
-            let pid = (num + cols / 2) / cols
+            let pid = (c.same.to_u64() * FULL + cols / 2) / cols
             if a.matrix { matrix[slot(i, j)] = pid.to_u32(); continue }
             // The one that comes first in the file comes first here.
             out.push_bytes(seqs[std.num.min(i, j)].id)
