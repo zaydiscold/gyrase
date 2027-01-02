@@ -282,10 +282,11 @@ fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
     defer input.close()
     let reader = gyrase.stream.Reader.new(input, a.file)?
     let rec = gyrase.fastx.Record.new()
+    let scale = gyrase.protein.Scale.new()
     out.push_str("id\tlength\tmass\tpI\tcharge_pH7\tgravy\te280_reduced\te280_disulfide\n")
     while reader.next(input, mut rec)? {
         out.push_bytes(rec.id())
-        if gyrase.protein.measure(rec.seq) is .Some(p) {
+        if scale.measure(rec.seq) is .Some(p) {
             out.push_str("\t${p.length}\t")
             out.push_str(std.text.fmt_f64_fixed(p.mass, 2))
             if p.rare { out.push_str("\tNA\tNA\tNA") } else {

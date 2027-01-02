@@ -348,15 +348,43 @@ test "position numbers at the start of pasted lines are not letters" {
     assert dump(b">a\n40 40 38\n12\n>b\nT0123\n")? == "a:40403812:|b:T0123:|"
 }
 
+/// A composition like that of a protein, of a few kinds of letters, or with many of one kind.
+fn composition(mut random: std.Tape) -> [u64; 26] {
+    let n: [u64; 26] = [0; 26]
+    let most = [3u64, 40, 4000, 2000000][random.pick(4)]
+    for aa in b"KRHDECY" { if random.pick(3) > 0 { n[(aa - 'A').to_u64()] = random.pick(most) } }
+    n
+}
+
+test "Newton's pI prints as the one by halves" (seed: u64, mut random: std.Tape) {
+    let ends = b"AMSPTVEGDK"
+    let ln10 = std.f64.ln(10.0)
+    for _ in 0..40u64 {
+        let g = gyrase.protein.Ionizable.of(composition(mut random), ends[random.pick(10)], ends[random.pick(10)])
+        assert std.text.fmt_f64_fixed(g.isoelectric_point(ln10), 3) == std.text.fmt_f64_fixed(g.by_halves(), 3)
+    }
+}
+
+test "charge at pH 7 is not changed by what is worked out beforehand" (seed: u64, mut random: std.Tape) {
+    let seq: Vec<u8> = []
+    for _ in 0..random.pick(300) + 1 { seq.push(b"ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwy"[random.pick(40)]) }
+    let n: [u64; 26] = [0; 26]
+    for b in seq { n[((b & 0xdf) - 'A').to_u64()] += 1 }
+    let g = gyrase.protein.Ionizable.of(n, seq[0] & 0xdf, seq[seq.len() - 1] & 0xdf)
+    let .Some(p) = gyrase.protein.Scale.new().measure(seq) else { assert false; return }
+    assert p.length == seq.len() && std.f64.to_bits(p.charge7) == std.f64.to_bits(g.charge(7.0))
+}
+
 test "protein properties, and refusal of unknown residues" {
-    let .Some(p) = gyrase.protein.measure(b"PETER*") else { assert false; return }
+    let scale = gyrase.protein.Scale.new()
+    let .Some(p) = scale.measure(b"PETER*") else { assert false; return }
     assert p.length == 5
     assert std.text.fmt_f64_fixed(p.pi, 2) == "4.53"
-    assert gyrase.protein.measure(b"PEXTER") is .None
+    assert scale.measure(b"PEXTER") is .None && scale.measure(b"PE*TER") is .None && scale.measure(b"PE{TER") is .None
     // Selenocysteine weighs 168.05 as a free amino acid; nothing gives it a hydropathy.
-    let .Some(u) = gyrase.protein.measure(b"GU") else { assert false; return }
+    let .Some(u) = scale.measure(b"GU") else { assert false; return }
     assert u.rare && std.text.fmt_f64_fixed(u.mass, 2) == "225.10" && !p.rare
-    assert gyrase.protein.measure(b"") is .None
+    assert scale.measure(b"") is .None
 }
 
 test "gzipped input is unzipped, including joined members" {

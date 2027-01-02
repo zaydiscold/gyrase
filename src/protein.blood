@@ -33,32 +33,47 @@ pub struct Properties {
     length: u64, mass: f64, pi: f64, charge7: f64, gravy: f64, e280: u64, e280_bridged: u64, rare: bool,
 }
 
+/// What every protein needs and no protein changes.
+pub struct Scale { priv mass: [f64; 26], priv hydropathy: [f64; 26], priv seven: Shares, priv ln10: f64 }
+
+pub fn Scale.new() -> Scale {
+    let s = Scale { mass: [0.0; 26], hydropathy: [0.0; 26], seven: Shares.at(7.0), ln10: std.f64.ln(10.0) }
+    for i in 0..26u64 {
+        s.mass[i] = mass('A' + i.to_u8())
+        s.hydropathy[i] = hydropathy('A' + i.to_u8())
+    }
+    s
+}
+
 /// `None` for an empty sequence or one with a letter that is no particular residue.
 /// A trailing `*` is ignored.
-pub fn measure(seq: [u8]) -> Option<Properties> {
+pub fn Scale.measure(s: Scale, seq: [u8]) -> Option<Properties> {
     let n = seq.len()
     if n > 0 && seq[n - 1] == '*' { n -= 1 }
     if n == 0 { return .None }
+    let bytes: [u64; 256] = [0; 256]
+    for c in seq[0..n] { bytes[c.to_u64()] += 1 }
     let counts: [u64; 26] = [0; 26]
-    for i in 0..n {
-        let c = seq[i] & 0xdf
-        if c < 'A' || c > 'Z' || mass(c) == 0.0 { return .None }
-        counts[(c - 'A').to_u64()] += 1
+    let known = 0u64
+    for i in 0..26u64 {
+        if s.mass[i] == 0.0 { continue }
+        counts[i] = bytes[65 + i] + bytes[97 + i]
+        known += counts[i]
     }
+    if known != n { return .None }
     let total = 0.0f64
     let hyd = 0.0f64
     for i in 0..26u64 {
-        let aa = 'A' + i.to_u8()
-        total += counts[i].to_f64() * mass(aa)
-        hyd += counts[i].to_f64() * hydropathy(aa)
+        total += counts[i].to_f64() * s.mass[i]
+        hyd += counts[i].to_f64() * s.hydropathy[i]
     }
     let ion = Ionizable.of(counts, seq[0] & 0xdf, seq[n - 1] & 0xdf)
     let e = counts[22] * 5500 + counts[24] * 1490
     .Some(Properties {
         length: n,
         mass: total - (n - 1).to_f64() * WATER,
-        pi: ion.isoelectric_point(),
-        charge7: ion.charge(7.0),
+        pi: ion.isoelectric_point(s.ln10),
+        charge7: ion.charge_from(s.seven, part(7.0 - ion.nterm), part(ion.cterm - 7.0)),
         gravy: hyd / n.to_f64(),
         e280: e,
         e280_bridged: e + counts[2] / 2 * 125,
@@ -67,9 +82,9 @@ pub fn measure(seq: [u8]) -> Option<Properties> {
 }
 
 /// Charged groups with the pK values of Bjellqvist et al. (1993, 1994).
-struct Ionizable { k: f64, r: f64, h: f64, d: f64, e: f64, c: f64, y: f64, nterm: f64, cterm: f64 }
+pub struct Ionizable { k: f64, r: f64, h: f64, d: f64, e: f64, c: f64, y: f64, nterm: f64, cterm: f64 }
 
-fn Ionizable.of(n: [u64; 26], first: u8, last: u8) -> Ionizable {
+pub fn Ionizable.of(n: [u64; 26], first: u8, last: u8) -> Ionizable {
     Ionizable {
         k: n[10].to_f64(), r: n[17].to_f64(), h: n[7].to_f64(), d: n[3].to_f64(),
         e: n[4].to_f64(), c: n[2].to_f64(), y: n[24].to_f64(),
@@ -84,15 +99,26 @@ fn Ionizable.of(n: [u64; 26], first: u8, last: u8) -> Ionizable {
 /// The charged fraction of a group whose pK is `x` pH units away.
 fn part(x: f64) -> f64 { 1.0 / (1.0 + std.f64.pow(10.0, x)) }
 
-fn Ionizable.charge(g: Ionizable, ph: f64) -> f64 {
-    let plus = part(ph - g.nterm) + g.k * part(ph - 10.0) + g.r * part(ph - 12.0) + g.h * part(ph - 5.98)
-    let minus = part(g.cterm - ph) + g.d * part(4.05 - ph) + g.e * part(4.45 - ph)
-        + g.c * part(9.0 - ph) + g.y * part(10.0 - ph)
+/// The charged fraction of each side chain at one pH.
+@derive(Copy)
+struct Shares { k: f64, r: f64, h: f64, d: f64, e: f64, c: f64, y: f64 }
+
+fn Shares.at(ph: f64) -> Shares {
+    Shares { k: part(ph - 10.0), r: part(ph - 12.0), h: part(ph - 5.98), d: part(4.05 - ph), e: part(4.45 - ph), c: part(9.0 - ph), y: part(10.0 - ph) }
+}
+
+fn Ionizable.charge_from(g: Ionizable, s: Shares, nterm: f64, cterm: f64) -> f64 {
+    let plus = nterm + g.k * s.k + g.r * s.r + g.h * s.h
+    let minus = cterm + g.d * s.d + g.e * s.e + g.c * s.c + g.y * s.y
     plus - minus
 }
 
+pub fn Ionizable.charge(g: Ionizable, ph: f64) -> f64 {
+    g.charge_from(Shares.at(ph), part(ph - g.nterm), part(g.cterm - ph))
+}
+
 /// Charge falls steadily as pH rises, so halving 0..14 always closes on the zero.
-fn Ionizable.isoelectric_point(g: Ionizable) -> f64 {
+pub fn Ionizable.by_halves(g: Ionizable) -> f64 {
     let lo = 0.0f64
     let hi = 14.0f64
     for _ in 0..50 {
@@ -100,4 +126,68 @@ fn Ionizable.isoelectric_point(g: Ionizable) -> f64 {
         if g.charge(mid) > 0.0 { lo = mid } else { hi = mid }
     }
     (lo + hi) / 2.0
+}
+
+/// How far the quick answer may be from the zero, in pH units.
+const NEAR: f64 = 0.0000001
+
+/// The same as [[Ionizable.by_halves]] in the three decimals that are printed, by Newton's method.
+///
+/// The charge on either side of the answer, at [[NEAR]], must have the right sign by far more than rounding can
+/// change. Then the zero lies between the two, and so does what halving finds. If every number there has the same
+/// three decimals, the answer stands. Otherwise, in about one protein of 2,500, halving decides.
+pub fn Ionizable.isoelectric_point(g: Ionizable, ln10: f64) -> f64 {
+    let c = Curve.of(g, ln10)
+    let lo = 0.0f64
+    let hi = 14.0f64
+    let ph = 7.0f64
+    for _ in 0..40 {
+        let (charge, slope) = c.at(ph)
+        if charge > 0.0 { lo = ph } else { hi = ph }
+        let next = ph + charge / slope
+        if !(next > lo && next < hi) { next = (lo + hi) / 2.0 }
+        let step = std.f64.abs(next - ph)
+        ph = next
+        // Newton squares the error, so the step after this one would be far below NEAR.
+        if step < 0.0001 { break }
+    }
+    let (above, _) = c.at(ph - NEAR)
+    let (below, _) = c.at(ph + NEAR)
+    let rounding = c.groups * 0.000000000001
+    let sure = above > rounding && below < -rounding
+    let same = std.f64.floor((ph - 2.0 * NEAR) * 1000.0 + 0.5) == std.f64.floor((ph + 2.0 * NEAR) * 1000.0 + 0.5)
+    if sure && same { ph } else { g.by_halves() }
+}
+
+/// The charge as a function of `10^pH`. Of `n` groups with `K = 10^-pK`, `n / (1 + K 10^pH)` hold a proton. Those are
+/// the charged ones of a base and the uncharged ones of an acid.
+struct Curve { n: [f64; 10], k: [f64; 10], acids: f64, groups: f64, ln10: f64 }
+
+/// `10^-pK` of K, R, H, D, E, C and Y.
+const SIDES: [f64; 7] = [0.0000000001, 0.000000000001, 0.0000010471285480508985, 0.00008912509381337459, 0.000035481338923357533, 0.000000001, 0.0000000001]
+
+fn Curve.of(g: Ionizable, ln10: f64) -> Curve {
+    let acids = 1.0 + g.d + g.e + g.c + g.y
+    let c = Curve { n: [g.k, g.r, g.h, g.d, g.e, g.c, g.y, 1.0, 1.0, 0.0], k: [0.0; 10], acids, groups: acids + 1.0 + g.k + g.r + g.h, ln10 }
+    for i in 0..7u64 { c.k[i] = SIDES[i] }
+    c.k[7] = std.f64.exp(-g.nterm * ln10)
+    c.k[8] = std.f64.exp(-g.cterm * ln10)
+    c
+}
+
+/// The charge, and how much it falls for each unit of pH.
+fn Curve.at(c: Curve, ph: f64) -> (f64, f64) {
+    let h = std.simd.f64x2.splat(std.f64.exp(ph * c.ln10))
+    let one = std.simd.f64x2.splat(1.0)
+    let held = std.simd.f64x2.splat(0.0)
+    let change = std.simd.f64x2.splat(0.0)
+    let i = 0u64
+    while i < 10 {
+        let share = std.simd.f64x2.div(one, std.simd.f64x2.add(one, std.simd.f64x2.mul(h, std.simd.f64x2.load_slice(c.k, i))))
+        let part = std.simd.f64x2.mul(std.simd.f64x2.load_slice(c.n, i), share)
+        held = std.simd.f64x2.add(held, part)
+        change = std.simd.f64x2.add(change, std.simd.f64x2.mul(part, std.simd.f64x2.sub(one, share)))
+        i += 2
+    }
+    (std.simd.f64x2.reduce_add(held) - c.acids, std.simd.f64x2.reduce_add(change) * c.ln10)
 }
