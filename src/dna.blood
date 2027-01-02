@@ -20,14 +20,31 @@ pub fn complement_table() -> [u8; 256] {
     t
 }
 
-/// Appends the reverse complement of `seq`.
+/// Appends the reverse complement of `seq`, 16 letters at a time. A letter and its complement differ by the same bits
+/// in both cases, and only the lowest five bits of the letter say by which.
 pub fn reverse_complement(seq: [u8], mut out: std.bytes.Bytes) {
     let t = complement_table()
     let from = out.len()
     let n = seq.len()
     out.resize(from + n, 0)
     let dst = out.slice_mut(from, from + n)
-    for i in 0..n { dst[i] = t[seq[n - 1 - i].to_u64()] }
+    let change: [u8; 32] = [0; 32]
+    for i in 0..32u64 { change[i] = t[64 + i] ^ (64 + i.to_u8()) }
+    let early = std.simd.u8x16.load(change, 0)
+    let late = std.simd.u8x16.load(change, 16)
+    let back = std.simd.u8x16.from_array(b"\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\0")
+    let five = std.simd.u8x16.splat(31)
+    let sixteen = std.simd.u8x16.splat(16)
+    let zero = std.simd.u8x16.splat(0)
+    let i = 0u64
+    while i + 16 <= n {
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(seq, n - 16 - i), back)
+        let k = v & five
+        let flip = std.simd.u8x16.swizzle(early, k) | std.simd.u8x16.swizzle(late, std.simd.u8x16.wrapping_sub(k, sixteen))
+        std.simd.u8x16.store(v ^ std.simd.u8x16.select(std.simd.u8x16.in_range(v, 64, 127), flip, zero), mut dst, i)
+        i += 16
+    }
+    while i < n { dst[i] = t[seq[n - 1 - i].to_u64()]; i += 1 }
 }
 
 /// How many bytes are G or C in either case, 16 at a time.

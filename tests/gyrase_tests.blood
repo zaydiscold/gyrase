@@ -261,6 +261,16 @@ test "translation in vectors is translation by codon" (seed: u64, mut random: st
     }
 }
 
+test "reverse complement in vectors is that of each letter" (seed: u64, mut random: std.Tape) {
+    let seq = mixed_dna(mut random, 200)
+    for b in 0..random.pick(2) * 256 { seq.push(b.to_u8()) }
+    let made = std.bytes.Bytes.new()
+    made.push_byte('x')
+    gyrase.dna.reverse_complement(seq, mut made)
+    assert made.len() == seq.len() + 1 && made.byte(0) == 'x'
+    for i in 0..seq.len() { assert made.byte(1 + i) == gyrase.dna.complement(seq[seq.len() - 1 - i]) }
+}
+
 test "vector counts match a plain loop" (seed: u64, mut random: std.Tape) {
     let v: Vec<u8> = []
     for _ in 0..random.pick(80) { v.push(random.pick(128).to_u8()) }
