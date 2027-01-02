@@ -228,14 +228,30 @@ fn sequence(data: [u8], last: bool, mut cur: Cursor, mut rec: Record) -> Step fa
 
 /// Appends `seq` as FASTA, wrapped at `width` letters (0 means one line).
 pub fn write_fasta(name: [u8], seq: [u8], width: u64, mut out: std.bytes.Bytes) {
+    write_name(name, mut out)
+    write_lines(seq, width, true, mut out)
+}
+
+pub fn write_name(name: [u8], mut out: std.bytes.Bytes) {
     out.push_byte('>')
     out.push_bytes(name)
     out.push_byte('\n')
-    let step = if width == 0 { std.num.max(seq.len(), 1) } else { width }
-    out.reserve(seq.len() + seq.len() / step + 1)
+}
+
+/// How many letters to write at a time: about `most`, in whole lines.
+pub fn whole_lines(width: u64, most: u64) -> u64 { if width == 0 { most } else { std.num.max(1, most / width) * width } }
+
+/// Appends the next letters of a sequence that comes in pieces of whole lines, of which this may be the last.
+pub fn write_lines(seq: [u8], width: u64, last: bool, mut out: std.bytes.Bytes) {
+    if width == 0 {
+        out.push_bytes(seq)
+        if last && seq.len() > 0 { out.push_byte('\n') }
+        return
+    }
+    out.reserve(seq.len() + seq.len() / width + 1)
     let at = 0u64
     while at < seq.len() {
-        let end = std.num.min(at + step, seq.len())
+        let end = std.num.min(at + width, seq.len())
         out.push_bytes(seq[at..end])
         out.push_byte('\n')
         at = end

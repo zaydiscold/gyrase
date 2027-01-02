@@ -6,6 +6,22 @@ pub struct Refused { why: str }
 
 const FULL: u64 = 1048576
 
+/// Writes `out` in the middle of a record, when that is full already. What [[flush]] would have written at the end of
+/// the record has to be written then too, so `some` is set.
+pub fn spill(mut out: std.bytes.Bytes, mut some: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() < FULL { return true }
+    some = true
+    flush(mut out)?
+}
+
+/// Ends a record of which `some` has been written.
+pub fn settle(mut out: std.bytes.Bytes, some: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !some || out.is_empty() { return true }
+    let open = std.sys.Stdio.write_out_or_broken_pipe(out)?
+    out.clear()
+    open
+}
+
 /// Writes and empties `out` once it is a megabyte. False when the reader has gone away.
 pub fn flush(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     if out.len() < FULL { return true }

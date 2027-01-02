@@ -165,24 +165,35 @@ fn revcomp(a: RevcompArgs, mut out: std.bytes.Bytes)
     let rec = gyrase.fastx.Record.new()
     let rc = std.bytes.Bytes.new()
     while reader.next(input, mut rec)? {
-        rc.clear()
-        gyrase.dna.reverse_complement(rec.seq, mut rc)
+        let some = false
         if reader.format() == .Fasta {
-            gyrase.fastx.write_fasta(rec.name, rc, a.width, mut out)
+            gyrase.fastx.write_name(rec.name, mut out)
+            let n = rec.seq.len()
+            let step = gyrase.fastx.whole_lines(a.width, PIECE)
+            let at = 0u64
+            while at < n {
+                let end = std.num.min(n, at.saturating_add(step))
+                rc.clear()
+                gyrase.dna.reverse_complement(rec.seq.view_of()[n - end..n - at], mut rc)
+                gyrase.fastx.write_lines(rc, a.width, end == n, mut out)
+                if !gyrase.command.spill(mut out, mut some)? { return }
+                at = end
+            }
         } else {
             out.push_byte('@')
             out.push_bytes(rec.name)
             out.push_byte('\n')
-            out.push_bytes(rc)
+            gyrase.dna.reverse_complement(rec.seq, mut out)
             out.push_str("\n+\n")
-            let q = rec.qual.view_of()
-            let i = q.len()
-            while i > 0 { i -= 1; out.push_byte(q[i]) }
+            gyrase.dna.reverse(rec.qual, mut out)
             out.push_byte('\n')
         }
-        if !gyrase.command.flush(mut out)? { return }
+        if !gyrase.command.settle(mut out, some)? || !gyrase.command.flush(mut out)? { return }
     }
 }
+
+/// Letters of a long sequence that are worked on at a time, so that no second copy of it is needed.
+const PIECE: u64 = 65536
 
 fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
@@ -197,29 +208,37 @@ fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
     let rc = std.bytes.Bytes.new()
     let aa = std.bytes.Bytes.new()
     let name = std.bytes.Bytes.new()
+    let step = gyrase.fastx.whole_lines(a.width, PIECE)
     while reader.next(input, mut rec)? {
-        if a.frame != 6 {
-            aa.clear()
-            code.translate(rec.seq, a.frame - 1, mut aa)
-            if a.genes && code.starts_with(rec.seq) {
-                let first = aa.slice_mut(0, 1)
-                first[0] = 'M'
-            }
-            gyrase.fastx.write_fasta(rec.name, aa, a.width, mut out)
-        } else {
-            rc.clear()
-            gyrase.dna.reverse_complement(rec.seq, mut rc)
-            for f in 0..6u64 {
-                aa.clear()
-                if f < 3 { code.translate(rec.seq, f, mut aa) } else { code.translate(rc, f - 3, mut aa) }
-                name.clear()
+        let some = false
+        let seq = rec.seq.view_of()
+        let start = a.genes && code.starts_with(seq)
+        for f in if a.frame == 6 { 0..6u64 } else { a.frame - 1..a.frame } {
+            name.clear()
+            if a.frame == 6 {
                 name.push_bytes(rec.id())
                 name.push_str(if f < 3 { "_frame=${f + 1}" } else { "_frame=-${f - 2}" })
                 name.push_bytes(rec.name.view_of()[rec.id().len()..])
-                gyrase.fastx.write_fasta(name, aa, a.width, mut out)
+            } else { name.push_bytes(rec.name) }
+            gyrase.fastx.write_name(name, mut out)
+            let n = seq.len().saturating_sub(f % 3) / 3
+            let at = 0u64
+            while at < n {
+                let end = std.num.min(n, at.saturating_add(step))
+                let (from, to) = (f % 3 + at * 3, f % 3 + end * 3)
+                aa.clear()
+                if f < 3 { code.translate(seq[from..to], 0, mut aa) } else {
+                    rc.clear()
+                    gyrase.dna.reverse_complement(seq[seq.len() - to..seq.len() - from], mut rc)
+                    code.translate(rc, 0, mut aa)
+                }
+                if start && at == 0 { let first = aa.slice_mut(0, 1); first[0] = 'M' }
+                gyrase.fastx.write_lines(aa, a.width, end == n, mut out)
+                if !gyrase.command.spill(mut out, mut some)? { return }
+                at = end
             }
         }
-        if !gyrase.command.flush(mut out)? { return }
+        if !gyrase.command.settle(mut out, some)? || !gyrase.command.flush(mut out)? { return }
     }
 }
 

@@ -269,6 +269,10 @@ test "reverse complement in vectors is that of each letter" (seed: u64, mut rand
     gyrase.dna.reverse_complement(seq, mut made)
     assert made.len() == seq.len() + 1 && made.byte(0) == 'x'
     for i in 0..seq.len() { assert made.byte(1 + i) == gyrase.dna.complement(seq[seq.len() - 1 - i]) }
+    made.clear()
+    gyrase.dna.reverse(seq, mut made)
+    assert made.len() == seq.len()
+    for i in 0..seq.len() { assert made.byte(i) == seq[seq.len() - 1 - i] }
 }
 
 test "vector counts match a plain loop" (seed: u64, mut random: std.Tape) {

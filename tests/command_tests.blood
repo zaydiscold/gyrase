@@ -39,3 +39,49 @@ test "align prints the alignment of each target in the order of the file, and th
         assert complaint == if broken { "record ${seqs.len() + 1}: the sequence holds a byte that is not a letter" } else { "" }
     }
 }
+
+/// Letters of DNA, the same for the same seed.
+fn dna_from(mut seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { seed = (seed * 48271) % 2147483647; out.push(b"ACGTacgtNR"[if seed % 50 == 0 { 8 + seed / 64 % 2 } else { seed / 64 % 8 }]) }
+    out
+}
+
+// The long ones are written in pieces. Then the output is no longer held until the record ends, and this must not show,
+// not even when the next record is damaged.
+test "revcomp and translate write a long sequence in pieces as if it were whole" {
+    let seed = 5u64
+    for (size, width) in [(200000u64, 60u64), (131072, 7), (196608, 0), (70001, 100000), (2600000, 61)] {
+        let seq = dna_from(mut seed, size)
+        let file = std.bytes.Bytes.new()
+        gyrase.fastx.write_fasta(b"long one", seq, 80, mut file)
+        file.push_str(">bad\nAC\x01\n")
+        let back = std.bytes.Bytes.new()
+        gyrase.dna.reverse_complement(seq, mut back)
+        for frame in [0u64, 1, 3, 6] {
+            let want = std.bytes.Bytes.new()
+            if frame == 0 { gyrase.fastx.write_fasta(b"long one", back, width, mut want) } else {
+                let code = gyrase.dna.Code.numbered(1)?
+                for f in if frame == 6 { 0..6u64 } else { frame - 1..frame } {
+                    let aa = std.bytes.Bytes.new()
+                    if f < 3 { code.translate(seq, f, mut aa) } else { code.translate(back, f - 3, mut aa) }
+                    let name = if frame != 6 { "long one" } else if f < 3 { "long_frame=${f + 1} one" } else { "long_frame=-${f - 2} one" }
+                    gyrase.fastx.write_fasta(std.bytes.of_str(name), aa, width, mut want)
+                }
+            }
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.sys.Fs.write("/l.fa", file.view_of().to_vec())?
+                let held = std.bytes.Bytes.new()
+                let complaint = try {
+                    if frame == 0 { revcomp(RevcompArgs { width, file: "/l.fa" }, mut held)? }
+                    else { translate(TranslateArgs { frame, table: 1, genes: false, width, file: "/l.fa" }, mut held)? }
+                    ""
+                } catch { gyrase.stream.Broken { why, .. } => why, _ => ? }
+                assert complaint == "record 2: the sequence holds a byte that is not a letter"
+                // At a megabyte everything goes out, and under it nothing does.
+                let written = std.sys.Stdio.Capture.stdout_bytes()
+                if want.len() >= 1048576 { assert held.is_empty() && written == want.view_of() } else { assert written.is_empty() && held.view_of() == want.view_of() }
+            }
+        }
+    }
+}

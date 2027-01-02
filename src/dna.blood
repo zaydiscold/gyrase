@@ -32,7 +32,7 @@ pub fn reverse_complement(seq: [u8], mut out: std.bytes.Bytes) {
     for i in 0..32u64 { change[i] = t[64 + i] ^ (64 + i.to_u8()) }
     let early = std.simd.u8x16.load(change, 0)
     let late = std.simd.u8x16.load(change, 16)
-    let back = std.simd.u8x16.from_array(b"\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\0")
+    let back = std.simd.u8x16.from_array(BACK)
     let five = std.simd.u8x16.splat(31)
     let sixteen = std.simd.u8x16.splat(16)
     let zero = std.simd.u8x16.splat(0)
@@ -46,6 +46,24 @@ pub fn reverse_complement(seq: [u8], mut out: std.bytes.Bytes) {
     }
     while i < n { dst[i] = t[seq[n - 1 - i].to_u64()]; i += 1 }
 }
+
+/// Appends `line` from its end to its start.
+pub fn reverse(line: [u8], mut out: std.bytes.Bytes) {
+    let from = out.len()
+    let n = line.len()
+    out.resize(from + n, 0)
+    let dst = out.slice_mut(from, from + n)
+    let back = std.simd.u8x16.from_array(BACK)
+    let i = 0u64
+    while i + 16 <= n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(line, n - 16 - i), back), mut dst, i)
+        i += 16
+    }
+    while i < n { dst[i] = line[n - 1 - i]; i += 1 }
+}
+
+/// The places of 16 letters from the last to the first.
+const BACK: [u8; 16] = b"\x0f\x0e\x0d\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01\0"
 
 /// How many bytes are G or C in either case, 16 at a time.
 pub fn count_gc(seq: [u8]) -> u64 {
