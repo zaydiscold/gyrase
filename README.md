@@ -148,7 +148,7 @@ The scripts are in [tools](tools) and run on Python with [these packages](tools/
 
 ## Build it, or build on it
 
-You need [Blood](https://blood-lang.org) 0.0.19.
+You need [Blood](https://blood-lang.org) 0.0.30.
 
 ```sh
 git clone https://github.com/zaydiscold/gyrase && cd gyrase

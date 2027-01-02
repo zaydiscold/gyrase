@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the Blood that gyrase is written for on a GitHub runner. usage: install_blood.sh PLATFORM FOLDER
 set -eu
-version=0.0.19
+version=0.0.30
 from=https://github.com/anomalyco/blood/releases/download/v$version
 mkdir -p "$2/blood" && cd "$2"
 curl -fsSLO "$from/blood-$version-$1.tar.gz"

@@ -10,6 +10,7 @@ Notes from building gyrase, 22 and 23 December 2026. Timings are in [benchmarks.
 - [All pairs: where EMBOSS scores too low](#all-pairs)
 - [A pI below 4.05](#a-pi-below-405)
 - [Blood 0.0.19](#blood-0019)
+- [Blood 0.0.30](#blood-0030)
 
 ## How the search skips without missing
 
@@ -109,3 +110,11 @@ Blood is pre-alpha, and this was a real program for it to chew on. What we met:
 - **A rotation by a variable goes through memory.** `alignr(a, b, k)` is one instruction when `k` is known beforehand. In a loop over `[8, 4, 2, 1]` it was a sixth of our running time.
 
 What we liked: vectors, threads and tests on random input all come with the language, and the hot loops come out as tight as we could have written them by hand.
+
+## Blood 0.0.30
+
+Every command gives the same bytes as before. What changed on the way from 0.0.19:
+
+- **Our reports are in.** Commands in a tuple variant and `Option<Handle>` from a C function were both fixed. So was the struct that borrows a slice and goes into a `Vec`.
+- **A large buffer costs more to grow on a Mac.** In 0.0.24 and later a buffer above 2 MB is copied when it grows, and for a moment both copies count. [That is on purpose](https://github.com/anomalyco/blood/pull/3591): growing it in place left memory behind when a program read many files. A sequence of 60 million letters took `kmers` from 66 MB to 164 MB. gyrase now asks for room once, from the size of the file, and is back at 68 MB. A gzipped file does not say how large it gets, so there it still takes 165 MB.
+- **Tests that use `Tasks.Deterministic` run in Blood's test VM,** which stops at 64 MB. In 0.0.30 there is no way to raise that ([blood#9310](https://github.com/anomalyco/blood/issues/9310)); a later version [gets one](https://github.com/anomalyco/blood/pull/14165). Five of ours loaded a library hundreds of times, and were refused. They run on `PoolTasks` now, with every case they had.

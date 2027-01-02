@@ -5,6 +5,8 @@ namespace gyrase.stream
 /// How much is read at a time.
 const WINDOW: u64 = 1048576
 const ZIPPED: u64 = 262144
+/// The most memory set aside at once for a long sequence. The longest human chromosome has 248 million letters.
+const AHEAD: u64 = 536870912
 /// The empty block that ends every complete bgzip file.
 const MARK: [u8; 28] = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0\x42\x43\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0"
 
@@ -36,6 +38,14 @@ fn Input.read(input: Input, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs
     }
 }
 
+/// How many bytes the input has to give, or 0 when that is not known, as for a pipe.
+fn Input.size(input: Input) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match input {
+        .Stdin => 0,
+        .File { fd } => std.sys.Fs.size(fd)?,
+    }
+}
+
 /// Records of one input, in order.
 pub struct Reader {
     priv path: str,
@@ -48,6 +58,7 @@ pub struct Reader {
     priv plain: Vec<u8>,
     priv bgzip: bool,
     priv tail: std.bytes.Bytes,
+    priv left: u64,
 }
 
 /// Reads far enough to know the format. `path` only names the input in errors.
@@ -75,12 +86,14 @@ pub fn Reader.start(input: Input, path: str) -> Reader
         plain: [],
         bgzip: false,
         tail: std.bytes.Bytes.new(),
+        left: input.size()?,
     }
     // A pipe may hand over one byte at a time, so it may take many reads to see the signature.
     while !r.last && r.buf.len() < 18 { r.more(input)? }
     let head = r.buf.view_of()
     if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
         r.zipped = true
+        r.left = 0
         r.bgzip = head.len() >= 18 && (head[3] & 4) != 0 && head[12] == 'B' && head[13] == 'C'
         r.raw = std.mem.replace(mut r.buf, std.bytes.Bytes.with_capacity(WINDOW * 2))
         r.last = false
@@ -126,6 +139,9 @@ pub fn Reader.next(mut r: Reader, input: Input, mut rec: gyrase.fastx.Record) ->
             .More => {
                 r.buf.consume(r.cur.at)
                 r.cur.at = 0
+                // On a Mac, Blood moves a large buffer each time it grows, and both copies count. A sequence this long
+                // may go on to the end of the file, so make room for that once. Pages that stay unused cost nothing.
+                if rec.seq.len() >= WINDOW / 2 { make_room(mut rec.seq, r.buf.len() + r.left) }
                 r.more(input)?
             },
         }
@@ -142,13 +158,26 @@ fn Reader.more(mut r: Reader, input: Input)
         return
     }
     let want = std.num.max(WINDOW, r.buf.len())
+    if r.buf.len() > WINDOW {
+        make_room(mut r.buf, r.left + WINDOW)
+        let free = r.buf.cap() - r.buf.len()
+        if free >= WINDOW { want = std.num.min(want, free) }
+    }
     let goal = r.buf.len() + want
     r.buf.reserve(want)
     while r.buf.len() < goal {
-        if read_named(input, r.path, mut r.buf)? == 0 { r.last = true; return }
+        let n = read_named(input, r.path, mut r.buf)?
+        if n == 0 { r.last = true; return }
+        r.left = r.left.saturating_sub(n)
         // Hand over what a slow pipe has given rather than waiting for a full window.
         if r.buf.len() * 2 >= goal { return }
     }
+}
+
+/// Gives `b` room for `more` bytes, up to [[AHEAD]].
+fn make_room(mut b: std.bytes.Bytes, more: u64) {
+    let want = std.num.min(more, AHEAD)
+    if b.cap() - b.len() < want { b.reserve(want) }
 }
 
 fn read_named(input: Input, path: str, mut into: std.bytes.Bytes) -> u64

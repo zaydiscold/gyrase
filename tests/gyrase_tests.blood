@@ -337,6 +337,41 @@ test "a bgzip file without its end marker is noticed" {
     }
 }
 
+/// The name and length of every record, and whether its letters are those of `want`.
+fn long_records(path: str, want: [[u8]]) -> str
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, gyrase.stream.Broken } {
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let reader = gyrase.stream.Reader.new(input, path)?
+    let rec = gyrase.fastx.Record.new()
+    let out = std.bytes.Bytes.new()
+    let n = 0u64
+    while reader.next(input, mut rec)? {
+        out.push_bytes(rec.name)
+        out.push_str(":${rec.seq.len()}:${n < want.len() && rec.seq.view_of() == want[n]}|")
+        n += 1
+    }
+    text(out)
+}
+
+// Longer than the window that is read at a time, so room is made ahead. On real threads for the same reason as below.
+test "sequences longer than a window arrive whole, wrapped or on one line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seed = 7u64
+        let a = letters_from(mut seed, 2500000, 20)
+        let b = letters_from(mut seed, 1048576, 20)
+        for width in [0u64, 60] {
+            let file = std.bytes.Bytes.new()
+            gyrase.fastx.write_fasta(b"a", a, width, mut file)
+            gyrase.fastx.write_fasta(b"b", b, width, mut file)
+            gyrase.fastx.write_fasta(b"c", b"ACGT", width, mut file)
+            std.sys.Fs.write("/long.fa", file.view_of().to_vec())?
+            assert long_records("/long.fa", [a, b, b"ACGT"])? == "a:2500000:true|b:1048576:true|c:4:true|"
+        }
+    }
+}
+
 test "a damaged file is named in the complaint" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         let z = std.compress.gzip.compress(b">a\nACGTTGCA\n")
@@ -414,9 +449,11 @@ test "search keeps the best hits and file order for ties" {
     assert none.len() == 6 && none[0].score == 0
 }
 
+// The library tests run on real threads: with `Tasks.Deterministic` they would run in Blood's test VM,
+// whose 64 MB a test cannot raise in 0.0.30, and loading a library over and over takes more.
 test "a library read in pieces of any size is the same library" {
     let file = b">one > two\r\nAA UU\n*\r\n>empty\n>three\nBZX\n\n>four\nWW\nW\n>five\nACD>EF\n>six\nK"
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Fs.write("/l.fa", file.to_vec())?
         let whole = gyrase.search.load("/l.fa", 2)?
         assert whole.len() == 6 && whole.letters == 18
@@ -437,7 +474,7 @@ fn same_library(a: gyrase.search.Library, b: gyrase.search.Library) -> bool {
 }
 
 test "a prepared library is the library it was made from" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let file = b">one two\nAAUU*\n>empty\n>three\nBZX\n>four\nWWW\n>\nK\n"
         std.sys.Fs.write("/l.fa", file.to_vec())?
         let plain = gyrase.search.load("/l.fa", 1)?
@@ -458,7 +495,7 @@ test "a prepared library is the library it was made from" {
 fn index_args(to: str) -> gyrase.search_command.IndexArgs { gyrase.search_command.IndexArgs { threads: 1, library: "/l.fa", to: to.clone() } }
 
 test "index overwrites prepared libraries and nothing else" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let fasta = b">one\nACDEFGH\n"
         for path in ["/l.fa", "/other.fa"] { std.sys.Fs.write(path, fasta.to_vec())? }
         let out = std.bytes.Bytes.new()
@@ -472,7 +509,7 @@ test "index overwrites prepared libraries and nothing else" {
 }
 
 test "a damaged prepared library is refused, wherever the damage is" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Fs.write("/l.fa", b">one\nACDEFGH\n>two\nWWW\n".to_vec())?
         gyrase.search.load("/l.fa", 1)?.write_index("/l.gyr")?
         let good = std.sys.Fs.read("/l.gyr")?
@@ -497,7 +534,7 @@ test "a damaged prepared library is refused, wherever the damage is" {
 }
 
 test "a damaged library is left to the reader that can name the record" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Fs.write("/bad.fa", b">a\nWWWW\n>b\nW\x01W\n>c\nW\n".to_vec())?
         for size in 1..20u64 { assert gyrase.search.load_pieces("/bad.fa", size, 2)? is .None }
         let why = try { let _ = gyrase.search.load("/bad.fa", 2)?; "" } catch { gyrase.stream.Broken { why, .. } => why, _ => ? }

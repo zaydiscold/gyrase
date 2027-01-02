@@ -232,6 +232,7 @@ pub fn write_fasta(name: [u8], seq: [u8], width: u64, mut out: std.bytes.Bytes) 
     out.push_bytes(name)
     out.push_byte('\n')
     let step = if width == 0 { std.num.max(seq.len(), 1) } else { width }
+    out.reserve(seq.len() + seq.len() / step + 1)
     let at = 0u64
     while at < seq.len() {
         let end = std.num.min(at + step, seq.len())
