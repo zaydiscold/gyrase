@@ -182,7 +182,7 @@ The same output in less time: version 0.4.0 against the version after it, on the
 | translate | 60 million random letters | 1.9x | 0.048 s to 0.027 s | 108 to 69 MB |
 | trim -m strict | 2,000 proteins by 400 columns | 3.2x | 0.083 s to 0.038 s | 7 to 31 MB |
 | trim -m strict | 600 proteins by 1,500 columns | 2.9x | 0.034 s to 0.018 s | 7 to 12 MB |
-| revcomp | 60 million random letters | 1.6x | 0.049 s to 0.032 s | 189 to 68 MB |
+| revcomp | 60 million random letters | 1.4x | 0.049 s to 0.032 s | 189 to 68 MB |
 | revcomp | reads, FASTQ | 1.3x | 0.058 s to 0.046 s | 6 to 5 MB |
 | antibody | 2,390 chains | 1.2x | 0.17 s to 0.13 s | 16 to 16 MB |
 | stats | reads, FASTQ packed with bgzip | 1.5x | 0.092 s to 0.031 s | 11 to 22 MB |
