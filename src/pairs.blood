@@ -380,7 +380,7 @@ fn unscored(b: u8, record: u64, at: u64, dna: bool) -> str {
 }
 
 fn read(a: Args) -> Vec<Sequence>
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()

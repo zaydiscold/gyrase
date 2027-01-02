@@ -127,7 +127,7 @@ fn run(c: Command, mut out: std.bytes.Bytes)
 }
 
 fn summarize(path: str) -> gyrase.stats.Summary
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
     defer input.close()
@@ -141,7 +141,7 @@ fn summarize(path: str) -> gyrase.stats.Summary
 }
 
 fn stats(a: StatsArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     if a.files.is_empty() { fail gyrase.command.Refused { why: "stats needs at least one file" } }
     out.push_str("file\tformat\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len\tN50\tQ20(%)\tQ30(%)\tGC(%)\n")
@@ -157,7 +157,7 @@ fn stats(a: StatsArgs, mut out: std.bytes.Bytes)
 }
 
 fn revcomp(a: RevcompArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()
@@ -185,7 +185,7 @@ fn revcomp(a: RevcompArgs, mut out: std.bytes.Bytes)
 }
 
 fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     if a.frame != 6 && (a.frame < 1 || a.frame > 3) { fail gyrase.command.Refused { why: "--frame must be 1, 2, 3 or 6" } }
     if a.genes && a.frame != 1 { fail gyrase.command.Refused { why: "--genes goes with --frame 1" } }
@@ -325,7 +325,7 @@ fn align(a: AlignArgs, mut out: std.bytes.Bytes)
 enum ReadError { Damaged { path: str, why: str }, Failed { kind: std.sys.IoKind, path: str } }
 
 fn protein(a: ProteinArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(a.file)?
     defer input.close()

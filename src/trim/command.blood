@@ -124,7 +124,7 @@ struct Genes { codes: Vec<std.bytes.Bytes>, of: Vec<u64> }
 
 /// Finds the gene of every row by name and checks that it encodes the row.
 fn Genes.load(path: str, a: gyrase.prune.Alignment, code: gyrase.dna.Code) -> Genes
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
     defer input.close()

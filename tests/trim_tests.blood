@@ -101,7 +101,7 @@ test "the result is the same with any number of threads" {
 }
 
 test "codons follow their amino acids, and a gene that encodes something else is refused" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let a = gyrase.prune.Alignment.new()
         a.add(b"one first", b"M-FU")?
         a.add(b"two", b"MWX-")?

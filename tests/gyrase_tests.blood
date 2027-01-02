@@ -64,7 +64,7 @@ fn dump_pieces(data: [u8], size: u64) -> str fails { gyrase.fastx.Bad } {
 
 /// The same as `dump`, through the file reader.
 fn dump_file(path: str) -> str
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
     defer input.close()
@@ -467,7 +467,7 @@ test "protein properties, and refusal of unknown residues" {
 }
 
 test "gzipped input is unzipped, including joined members" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let z = std.compress.gzip.compress(b">a\nAC\n")
         let z2 = std.compress.gzip.compress(b"GT\n")
         for b in z2 { z.push(b) }
@@ -476,13 +476,13 @@ test "gzipped input is unzipped, including joined members" {
     }
 }
 
-fn complaint(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn complaint(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     try { dump_file(path)? } catch { gyrase.stream.Broken { path: named, why } => "$named: $why", _ => ? }
 }
 
 /// Whether the reader thinks `file` lost its end.
 fn unfinished(file: [u8]) -> bool
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     std.sys.Fs.write("/b.gz", file.to_vec())?
     let input = gyrase.stream.Input.open("/b.gz")?
@@ -494,7 +494,7 @@ fn unfinished(file: [u8]) -> bool
 }
 
 test "a bgzip file without its end marker is noticed" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let plain = std.compress.gzip.compress(b">a\nAC\n")
         assert !unfinished(plain)?
         let block = std.bytes.Bytes.new()
@@ -506,9 +506,72 @@ test "a bgzip file without its end marker is noticed" {
     }
 }
 
+/// Packs `data` into bgzip blocks of `size` bytes.
+fn blocks(data: [u8], size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    loop {
+        // The last block is empty and marks the end.
+        let end = std.num.min(data.len(), at + size)
+        let body = std.compress.gzip.compress(data[at..end])
+        out.push_bytes(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0")
+        out.push_u16_le((body.len() + 7).to_u16())
+        out.push_bytes(body.view_of()[10..body.len()])
+        if at == end { break }
+        at = end
+    }
+    out.into_vec()
+}
+
+/// What a file gives, or what is wrong with it. Everything before the damage must be the same too.
+fn outcome(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input = gyrase.stream.Input.open(path)?
+    defer input.close()
+    let out = std.bytes.Bytes.new()
+    let rec = gyrase.fastx.Record.new()
+    try {
+        let reader = gyrase.stream.Reader.new(input, "x")?
+        while reader.next(input, mut rec)? { put(rec, mut out) }
+        out.push_str(if reader.unfinished() { "unfinished" } else { "" })
+    } catch { gyrase.stream.Broken { why, .. } => out.push_str(why), _ => ? }
+    text(out)
+}
+
+test "bgzip blocks unpacked side by side give what one decoder gives, damaged or not" (seed: u64, mut random: std.Tape) {
+    let file = std.bytes.Bytes.new()
+    for i in 0..random.pick(2500) + 500 {
+        file.push_str(">r$i\n")
+        for _ in 0..random.pick(60) { for _ in 0..random.pick(40) { file.push_byte(b"ACGT"[random.pick(4)]) } }
+        file.push_byte('\n')
+    }
+    let size = [700u64, 20000, 65280][random.pick(3)]
+    let whole = blocks(file, size)
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for harm in 0..6u64 {
+            let bad = whole.clone()
+            let at = random.pick(bad.len())
+            match harm {
+                0 => {},
+                1 => { bad[at] = bad[at] ^ (1u8 << random.pick(8).to_u8()) },
+                2 => bad.truncate(at),
+                3 => bad.truncate(bad.len() - 28),
+                4 => { for _ in 0..40u64 { bad.push(0) } },
+                _ => { for b in std.compress.gzip.compress(b"\n>more\nACGT\n") { bad.push(b) } },
+            }
+            // With another name in the first block it is no bgzip file, and one decoder reads it from end to end.
+            let plain = bad.clone()
+            if plain.len() > 13 { plain[13] = 'D' }
+            std.sys.Fs.write("/b.gz", bad)?
+            std.sys.Fs.write("/p.gz", plain)?
+            let (got, want) = (outcome("/b.gz")?, outcome("/p.gz")?)
+            assert got == want || got == "${want}unfinished"
+        }
+    }
+}
+
 /// The name and length of every record, and whether its letters are those of `want`.
 fn long_records(path: str, want: [[u8]]) -> str
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
     defer input.close()
@@ -549,7 +612,7 @@ test "sequences longer than a window arrive whole, wrapped or on one line" {
 }
 
 test "a damaged file is named in the complaint" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let z = std.compress.gzip.compress(b">a\nACGTTGCA\n")
         std.sys.Fs.write("/cut.gz", z[0..z.len() - 6].to_vec())?
         std.sys.Fs.write("/bad.fq", b"@a\nAC\n+\nI\n")?

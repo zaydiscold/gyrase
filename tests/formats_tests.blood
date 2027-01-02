@@ -7,14 +7,14 @@ fn text(a: gyrase.prune.Alignment) -> str {
 }
 
 /// The names and rows of a file, or what is wrong with it.
-fn seen(data: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn seen(data: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let bytes: [u8] = data
     std.sys.Fs.write("/a", bytes.to_vec())?
     try { text(read("/a")?) } catch { gyrase.stream.Broken { why, .. } => why, _ => ? }
 }
 
 test "every format says what it is" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert seen("")? == ""
         assert seen(">a b\nAC-\n>c\nG.T\n")? == "a b=AC- c=G.T "
         assert seen("CLUSTAL W (1.83)\n\na  AC- 2\nc  G.T 2\n   *:.\n\na  T 3\nc  - 2\n")? == "a=AC-T c=G.T- "
@@ -25,7 +25,7 @@ test "every format says what it is" {
 }
 
 test "PHYLIP letters may follow each other or come in blocks" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert seen(" 2 4\na ACGT\nc TT--\n")? == "a=ACGT c=TT-- "
         assert seen("2 4\na AC\nGT\nc TT\n--\n")? == "a=ACGT c=TT-- "
         assert seen("2 4\na AC\nc TT\n\nGT\n--\n")? == "a=ACGT c=TT-- "
@@ -41,14 +41,14 @@ test "PHYLIP letters may follow each other or come in blocks" {
 }
 
 test "a NEXUS name is the same with spaces in quotes and with underscores" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert seen("#NEXUS\nmatrix\n'Homo sapiens' AC\nPan_paniscus GT\n\nHomo_sapiens A\n'Pan paniscus' C\n;\n")?
             == "Homo sapiens=ACA Pan_paniscus=GTC "
     }
 }
 
 test "a damaged alignment is refused" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         for bad in ["2 4\na ACGT\n", "2 4\na ACGT\nc ACG\n", "2\na A\n", "2 x\n", "99999999999999999999 1\na A\n", "0 0\nb A\n",
             "# STOCKHOLM 1.0\na AC\n", "# STOCKHOLM 1.0\na AC\nb A\n//\n", "# STOCKHOLM 1.0\na A C\n//\n",
             "CLUSTAL\n\na AC\nb A\n", "CLUSTAL\n\na A1\n", "CLUSTAL\n\na\n",
@@ -62,7 +62,7 @@ test "a damaged alignment is refused" {
 }
 
 test "what is written reads back the same" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let names: Vec<[u8]> = [b"a", b"b'(c", b"long_name"]
         for format in [Format.Fasta, .Phylip, .Clustal, .Nexus, .Stockholm] {
             for width in [1u64, 59, 60, 61, 150] {

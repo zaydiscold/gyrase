@@ -6,7 +6,7 @@ pub enum Format { Fasta, Phylip, Clustal, Nexus, Stockholm }
 
 /// Reads an alignment of any format, plain or gzipped, from a file or standard input.
 pub fn read(path: str) -> gyrase.prune.Alignment
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let input = gyrase.stream.Input.open(path)?
     defer input.close()

@@ -5,6 +5,10 @@ namespace gyrase.stream
 /// How much is read at a time.
 const WINDOW: u64 = 1048576
 const ZIPPED: u64 = 262144
+/// Compressed bytes of a bgzip file to look for blocks in, and the most blocks that are unpacked together. A block
+/// holds at most 64 KB.
+const PACKED: u64 = 1048576
+const BLOCKS: u64 = 128
 /// The most memory set aside at once for a long sequence. The longest human chromosome has 248 million letters.
 const AHEAD: u64 = 536870912
 /// The empty block that ends every complete bgzip file.
@@ -59,13 +63,21 @@ pub struct Reader {
     priv packed: u64,
     priv taken: u64,
     priv bgzip: bool,
+    /// While true, `raw` begins with a block of a bgzip file, and `ready` has unpacked ones: `done` of them are used
+    /// up, and so are `inside` bytes of the next one.
+    priv apart: bool,
+    priv dry: bool,
+    priv ready: Vec<Vec<u8>>,
+    priv done: u64,
+    priv inside: u64,
+    priv made: u64,
     priv tail: std.bytes.Bytes,
     priv left: u64,
 }
 
 /// Reads far enough to know the format. `path` only names the input in errors.
 pub fn Reader.new(input: Input, path: str) -> Reader
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     let r = Reader.start(input, path)?
     r.begin()?
@@ -75,7 +87,7 @@ pub fn Reader.new(input: Input, path: str) -> Reader
 /// Starts to read a file that may hold something else than sequences: look at what is [[ahead]], then go on with
 /// either [[begin]] and [[next]] or [[rest]].
 pub fn Reader.start(input: Input, path: str) -> Reader
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     let r = Reader {
         path: path.clone(),
@@ -88,6 +100,12 @@ pub fn Reader.start(input: Input, path: str) -> Reader
         packed: 0,
         taken: 0,
         bgzip: false,
+        apart: false,
+        dry: false,
+        ready: [],
+        done: 0,
+        inside: 0,
+        made: 0,
         tail: std.bytes.Bytes.new(),
         left: input.size()?,
     }
@@ -102,7 +120,8 @@ pub fn Reader.start(input: Input, path: str) -> Reader
         r.bgzip = head.len() >= 18 && (head[3] & 4) != 0 && head[12] == 'B' && head[13] == 'C'
         r.raw = std.mem.replace(mut r.buf, std.bytes.Bytes.with_capacity(WINDOW * 2))
         r.last = false
-        r.keep_tail()
+        r.apart = r.bgzip
+        r.keep_tail(r.raw.len())
         r.inflate(input, true)?
     }
     while !r.last && gyrase.fastx.skip_blank(r.buf, 0) + 3 > r.buf.len() { r.more(input)? }
@@ -119,7 +138,7 @@ pub fn Reader.ahead(r: Reader) -> [u8] { r.buf.view_of() }
 
 /// Everything to the end of the input, unzipped.
 pub fn Reader.rest(mut r: Reader, input: Input) -> std.bytes.Bytes
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     while !r.last { r.more(input)? }
     std.mem.replace(mut r.buf, std.bytes.Bytes.new())
@@ -129,7 +148,7 @@ pub fn Reader.format(r: Reader) -> gyrase.fastx.Format { r.cur.format }
 
 /// Reads the next record into `rec`. Returns false at the end.
 pub fn Reader.next(mut r: Reader, input: Input, mut rec: gyrase.fastx.Record) -> bool
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     loop {
         let found = try { gyrase.fastx.step(r.buf, r.last, mut r.cur, mut rec)? } catch { e => fail r.broken(e) }
@@ -156,7 +175,7 @@ pub fn Reader.next(mut r: Reader, input: Input, mut rec: gyrase.fastx.Record) ->
 /// Appends a window of input, or marks the end. A record longer than the window doubles the next read,
 /// so one very long line is not searched over and over.
 fn Reader.more(mut r: Reader, input: Input)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     if r.zipped {
         r.inflate(input, false)?
@@ -182,10 +201,11 @@ fn Reader.more(mut r: Reader, input: Input)
 /// About how much the rest of a compressed file holds, if it goes on as it began. Of a pipe, only what has been read
 /// counts.
 fn Reader.hidden(r: Reader) -> u64 {
-    let used = r.taken - std.num.min(r.taken, r.gzip.staged_input())
+    let unused = if r.apart { r.raw.len() } else { r.gzip.staged_input() }
+    let used = r.taken - std.num.min(r.taken, unused)
     if used == 0 { return 0 }
-    let share = (r.packed + r.taken - used).to_f64() / used.to_f64()
-    std.num.min((r.gzip.bytes_out().to_f64() * share * 1.1).to_u64(), AHEAD)
+    let share = (r.packed + unused).to_f64() / used.to_f64()
+    std.num.min(((r.made + r.gzip.bytes_out()).to_f64() * share * 1.1).to_u64(), AHEAD)
 }
 
 /// Gives `b` room for `more` bytes, up to [[AHEAD]].
@@ -204,11 +224,11 @@ fn Reader.broken(r: Reader, e: gyrase.fastx.Bad) -> Broken {
     Broken { path: r.path.clone(), why: "record ${e.record}: ${e.why}" }
 }
 
-/// Remembers the last bytes of the compressed file.
-fn Reader.keep_tail(mut r: Reader) {
+/// Remembers the last bytes of the compressed file, of which `raw` ends with `fresh` new ones.
+fn Reader.keep_tail(mut r: Reader, fresh: u64) {
     if !r.bgzip { return }
     let n = r.raw.len()
-    r.tail.push_bytes(r.raw.view_of()[n - std.num.min(n, MARK.len)..n])
+    r.tail.push_bytes(r.raw.view_of()[n - std.num.min(fresh, MARK.len)..n])
     if r.tail.len() > MARK.len { r.tail.consume(r.tail.len() - MARK.len) }
 }
 
@@ -218,7 +238,7 @@ pub fn Reader.unfinished(r: Reader) -> bool { r.last && r.bgzip && r.tail.view_o
 
 /// Appends about a window of unzipped data. `first` means `raw` already holds unread input.
 fn Reader.inflate(mut r: Reader, input: Input, first: bool)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, Broken } {
     try { r.unzip(input, first)? } catch {
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
@@ -227,7 +247,7 @@ fn Reader.inflate(mut r: Reader, input: Input, first: bool)
 }
 
 fn Reader.unzip(mut r: Reader, input: Input, first: bool)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.compress.gzip.Error } {
     let want = std.num.max(WINDOW, r.buf.len())
     if r.buf.len() > WINDOW { make_room(mut r.buf, std.num.max(want, r.hidden())) }
@@ -235,24 +255,91 @@ fn Reader.unzip(mut r: Reader, input: Input, first: bool)
     let fresh = first
     // Unpacked straight into the buffer, which is the only copy.
     let out = std.mem.replace(mut r.buf, std.bytes.Bytes.new()).into_vec()
+    if r.apart {
+        let enough = r.unblock(input, goal, mut out)?
+        if enough { r.buf = std.bytes.Bytes.from_vec(move out); return }
+        fresh = true
+    }
     while out.len() < goal {
         let room = goal - out.len()
         if !fresh {
             let (_, drained) = r.gzip.push_bounded(b"", room, mut out)?
             if drained > 0 { continue }
             r.raw.clear()
-            r.raw.reserve(ZIPPED)
-            let n = read_named(input, r.path, mut r.raw)?
-            r.packed = r.packed.saturating_sub(n)
-            r.taken += n
-            if n == 0 {
+            if r.fetch(input)? == 0 {
                 if r.gzip.finish_bounded(room, mut out)? == 0 { r.last = true; break }
                 continue
             }
-            r.keep_tail()
         }
         fresh = false
         let _ = r.gzip.push_bounded(r.raw, room, mut out)?
     }
     r.buf = std.bytes.Bytes.from_vec(move out)
+}
+
+/// Reads more of the compressed file to the end of `raw`, and says how much.
+fn Reader.fetch(mut r: Reader, input: Input) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    r.raw.reserve(ZIPPED)
+    let n = read_named(input, r.path, mut r.raw)?
+    r.packed = r.packed.saturating_sub(n)
+    r.taken += n
+    r.keep_tail(n)
+    n
+}
+
+/// The size of the bgzip block at the start of `b`, or 0 when it is none or not all there.
+fn block(b: [u8]) -> u64 {
+    if b.len() < MARK.len || b[0..4] != b"\x1f\x8b\x08\x04" || b[10..16] != b"\x06\0BC\x02\0" { return 0 }
+    let size = std.bytes.load_u16_le(b, 16).to_u64() + 1
+    if size < MARK.len || size > b.len() { 0 } else { size }
+}
+
+/// Unpacks the blocks of a bgzip file on all cores until `out` is `goal` bytes long or the file ends. False when
+/// something else than a sound block comes next. Then `gzip` goes on with `raw` from there, as if it had unpacked all
+/// before it, so what is wrong shows at the same place and in the same words as without blocks.
+fn Reader.unblock(mut r: Reader, input: Input, goal: u64, mut out: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.compress.gzip.Error } {
+    loop {
+        while r.done < r.ready.len() && out.len() < goal {
+            let left = r.ready[r.done].view_of()[r.inside..]
+            let n = std.num.min(left.len(), goal - out.len())
+            out.push_bytes(left[0..n])
+            r.inside += n
+            if n == left.len() { r.done += 1; r.inside = 0 }
+        }
+        if out.len() >= goal { return true }
+        while !r.dry && r.raw.len() < PACKED { if r.fetch(input)? == 0 { r.dry = true } }
+        if r.raw.is_empty() { r.last = true; return true }
+        let raw = r.raw.view_of()
+        let cuts: Vec<(u64, u64)> = []
+        let at = 0u64
+        while cuts.len() < BLOCKS {
+            let size = block(raw[at..])
+            if size == 0 { break }
+            cuts.push((at, at + size))
+            at += size
+        }
+        r.ready = []
+        r.done = 0
+        let used = 0u64
+        let plains = std.tasks.par_map_dynamic(cuts, 1) { cut =>
+            let plain: Vec<u8> = []
+            let sound = (try std.compress.gzip.decompress_into(raw[cut.0..cut.1], 65536, mut plain)) is .Ok(_)
+            (sound, plain)
+        }
+        for (sound, plain) in mut plains {
+            if !sound { break }
+            used = cuts[r.ready.len()].1
+            r.made += plain.len()
+            r.ready.push(std.mem.replace(mut plain, []))
+        }
+        if used == 0 {
+            // An empty block first, because what may follow the last block may not stand at the start.
+            if r.made > 0 || r.taken > r.raw.len() { let _ = r.gzip.push_bounded(MARK, 1, mut out)? }
+            r.apart = false
+            return false
+        }
+        r.raw.consume(used)
+    }
 }

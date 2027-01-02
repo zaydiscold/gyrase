@@ -65,7 +65,7 @@ pub fn Alignment.add(mut a: Alignment, name: [u8], seq: [u8]) fails { Uneven } {
 
 /// The records that `reader` has left, as rows.
 pub fn gather(mut reader: gyrase.stream.Reader, input: gyrase.stream.Input, path: str) -> Alignment
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken } {
     let rec = gyrase.fastx.Record.new()
     let a = Alignment.new()
