@@ -128,3 +128,107 @@ test "codons follow their amino acids, and a gene that encodes something else is
         let _ = Genes.load("/mito.fa", mito, gyrase.dna.Code.numbered(2)?)?
     }
 }
+
+/// The likeness of each column a pair and a column at a time, in the same order of additions: 32 shares of the
+/// different rows, each row with those before it. Then the mean identity, and that of the nearest.
+fn likeness_plainly(lines: [str], dna: bool) -> Vec<u64> {
+    let letters: [u8] = if dna { b"ACGT" } else { b"ARNDCQEGHILKMFPSTWYV" }
+    let rows: Vec<str> = []
+    let copies: Vec<u64> = []
+    for line in lines {
+        let known = false
+        for i in 0..rows.len() { if rows[i] == line { copies[i] += 1; known = true } }
+        if !known { rows.push(line.clone()); copies.push(1) }
+    }
+    let place: [u64; 256] = [99; 256]
+    for k in 0..letters.len() { place[letters[k].to_u64()] = k; place[letters[k].to_u64() + 32] = k }
+    if dna { place[85] = 3; place[117] = 3 }
+    let w = lines[0].len()
+    let far = Vec.filled(w, 0.0f64)
+    let weight = Vec.filled(w, 0.0f64)
+    let total = 0.0f64
+    let nearest = Vec.filled(rows.len(), 0.0f64)
+    for share in 0..32u64 {
+        let my_far = Vec.filled(w, 0.0f64)
+        let my_weight = Vec.filled(w, 0.0f64)
+        let sum = 0.0f64
+        let i = share
+        while i < rows.len() {
+            let some = false
+            for c in 0..w { if place[rows[i].byte(c).to_u64()] < 99 { some = true } }
+            if copies[i] > 1 && some { sum += (copies[i] * (copies[i] - 1) / 2).to_f64(); nearest[i] = 1.0 }
+            for j in 0..i {
+                let same = 0u64
+                let any = 0u64
+                for c in 0..w {
+                    let (a, b) = (place[rows[i].byte(c).to_u64()], place[rows[j].byte(c).to_u64()])
+                    if a < 99 || b < 99 { any += 1; if a == b { same += 1 } }
+                }
+                if any == 0 { continue }
+                let share = same.to_f64() / any.to_f64()
+                let pairs = (copies[i] * copies[j]).to_f64()
+                sum += share * pairs
+                nearest[i] = std.num.max(nearest[i], share)
+                nearest[j] = std.num.max(nearest[j], share)
+                let by = (1.0 - share) * pairs
+                for c in 0..w {
+                    let (a, b) = (place[rows[i].byte(c).to_u64()], place[rows[j].byte(c).to_u64()])
+                    if a == 99 || b == 99 { continue }
+                    let squares = 0.0f64
+                    for k in 0..letters.len() {
+                        let d = (gyrase.align.BLOSUM62[k * 24 + a] - gyrase.align.BLOSUM62[k * 24 + b]).to_f64()
+                        squares += d * d
+                    }
+                    my_far[c] += by * (if dna { if a == b { 0.0 } else { std.f64.sqrt(2.0) } } else { std.f64.sqrt(squares) })
+                    my_weight[c] += by
+                }
+            }
+            i += 32
+        }
+        total += sum
+        for c in 0..w { far[c] += my_far[c]; weight[c] += my_weight[c] }
+    }
+    let n = lines.len()
+    let out: Vec<u64> = []
+    for c in 0..w {
+        let filled = 0u64
+        for line in lines { if line.byte(c) != '-' { filled += 1 } }
+        let score = if filled * 5 <= n { 0.0 } else if weight[c] == 0.0 { 1.0 } else { std.f64.exp(-far[c] / weight[c]) }
+        out.push(std.f64.to_bits(score))
+    }
+    out.push(std.f64.to_bits(if n > 1 { 2.0 * total / (n * (n - 1)).to_f64() } else { 1.0 }))
+    let near = 0.0f64
+    for i in 0..rows.len() { near += nearest[i] * copies[i].to_f64() / n.to_f64() }
+    out.push(std.f64.to_bits(near))
+    out
+}
+
+// Every bit counts here, because a column stays or goes by a comparison with one of these numbers.
+test "likeness is the same to the last bit as a pair at a time, on any number of threads" (seed: u64, mut random: std.Tape) {
+    let dna = random.pick(3) == 0
+    let letters: [u8] = if dna { b"ACGTacgtUN-" } else { b"ARNDCQEGHILKMFPSTWYVarndXB--" }
+    let w = random.pick(40) + 1
+    let count = [random.pick(6) + 1, random.pick(60) + 1, random.pick(40) + 128][random.pick(3)]
+    let first: Vec<u8> = []
+    for _ in 0..w { first.push(letters[random.pick(letters.len())]) }
+    let lines: Vec<str> = []
+    for _ in 0..count {
+        if !lines.is_empty() && random.pick(6) == 0 { lines.push(lines[random.pick(lines.len())].clone()); continue }
+        let line = std.bytes.Bytes.new()
+        for c in 0..w { line.push_byte(if random.pick(3) == 0 { letters[random.pick(letters.len())] } else { first[c] }) }
+        lines.push(line.into_str_lossy())
+    }
+    let want = likeness_plainly(lines, dna)
+    let a = rows(lines)?
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let gaps = a.gaps(1)
+        for threads in [1u64, 3, 256] {
+            let l = likeness(a, dna, gaps, threads)
+            let got: Vec<u64> = []
+            for x in l.columns { got.push(std.f64.to_bits(x)) }
+            got.push(std.f64.to_bits(l.mean))
+            got.push(std.f64.to_bits(l.nearest))
+            assert got == want
+        }
+    }
+}

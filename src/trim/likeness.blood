@@ -33,11 +33,11 @@ fn different(a: gyrase.prune.Alignment) -> Different {
     d
 }
 
-/// The distance of two letters, and whether both have one. 21 by 21, with nothing for [[NONE]].
-struct Distances { far: Vec<f64>, both: Vec<f64> }
+/// The distance of two letters, and 1 if both have one. 32 by 32, with nothing for [[NONE]].
+struct Distances { both: [simd<f64, 2>; 1024] }
 
 fn distances(dna: bool) -> Distances {
-    let d = Distances { far: Vec.filled(441, 0.0f64), both: Vec.filled(441, 0.0f64) }
+    let d = Distances { both: [std.simd.f64x2.splat(0.0); 1024] }
     let n = if dna { 4u64 } else { 20 }
     for i in 0..n { for j in 0..n {
         let sum = 0.0f64
@@ -47,8 +47,7 @@ fn distances(dna: bool) -> Distances {
                 sum += by * by
             }
         }
-        d.far[i * 21 + j] = std.f64.sqrt(sum)
-        d.both[i * 21 + j] = 1.0
+        d.both[i * 32 + j] = std.simd.f64x2.from_array([std.f64.sqrt(sum), 1.0])
     } }
     d
 }
@@ -70,66 +69,152 @@ fn encode(a: gyrase.prune.Alignment, rows: [u64], stride: u64, dna: bool) -> Vec
     out
 }
 
-struct Sums { share: u64, far: Vec<f64>, weight: Vec<f64>, identity: f64, nearest: Vec<f64> }
+/// Columns whose sums are kept in registers at a time.
+const ABREAST: u64 = 8
+/// Rows that each share goes through between two looks at the other sums. Their weights are held all at once.
+const ROUND: u64 = 4
+
+/// What one share knows about whole rows.
+struct Sums { identity: f64, nearest: Vec<f64> }
 
 /// The time grows with the square of the number of different sequences. The memory does not.
+///
+/// The rows are dealt out to [[SHARES]] shares, and each share adds up its pairs in the order of the rows, whatever
+/// the number of threads. A round first weighs the pairs of a few rows of each share. Then every share adds them
+/// column by column, which can go on at the same time in different parts of the alignment.
 fn likeness(a: gyrase.prune.Alignment, dna: bool, gaps: [u64], threads: u64) -> Likeness needs { std.tasks.Tasks } {
     let w = a.columns
     let d = different(a)
+    let rows = d.rows.len()
     let stride = (w + 15) / 16 * 16
     let codes = encode(a, d.rows, stride, dna)
+    let upright = Upright.of(codes, rows, stride)
     let table = distances(dna)
-    let next = std.sync.Atomic.new(0u64)
-    let parts = std.tasks.par_map_dynamic(gyrase.search.crew(threads, std.num.min(SHARES, d.rows.len())), 1) { _ =>
-        let mine: Vec<Sums> = []
-        loop {
-            let share = next.fetch_add(1, .Relaxed)
-            if share >= SHARES { break }
-            let s = Sums { share, far: Vec.filled(w, 0.0), weight: Vec.filled(w, 0.0), identity: 0.0, nearest: Vec.filled(d.rows.len(), 0.0) }
-            let i = share
-            while i < d.rows.len() {
-                let x = codes.view_of()[i * stride..(i + 1) * stride]
-                if d.copies[i] > 1 && identity(x, x) > 0.0 {
-                    s.identity += (d.copies[i] * (d.copies[i] - 1) / 2).to_f64()
-                    s.nearest[i] = 1.0
-                }
-                for j in 0..i {
-                    let y = codes.view_of()[j * stride..(j + 1) * stride]
-                    let same = identity(x, y)
-                    if same < 0.0 { continue }
-                    let pairs = (d.copies[i] * d.copies[j]).to_f64()
-                    s.identity += same * pairs
-                    s.nearest[i] = std.num.max(s.nearest[i], same)
-                    s.nearest[j] = std.num.max(s.nearest[j], same)
-                    s.add(x, y, (1.0 - same) * pairs, table)
-                }
-                i += SHARES
-            }
-            mine.push(s)
+    let crew = gyrase.command.threads(threads)
+    let shares: Vec<u64> = []
+    for s in 0..std.num.min(SHARES, rows) { shares.push(s) }
+    let sums: Vec<Sums> = []
+    for _ in shares { sums.push(Sums { identity: 0.0, nearest: Vec.filled(rows, 0.0) }) }
+    // Distance and weight of every column, for one share after the other.
+    let far = Vec.filled(shares.len() * stride * 2, 0.0f64)
+    let first = 0u64
+    while first < rows {
+        let last = std.num.min(rows, first + SHARES * ROUND)
+        let same = spread(crew, last - first) { k => alike(codes, stride, first + k) }
+        let weights: Vec<Vec<f64>> = []
+        for i in first..last { weights.push(sums[i % SHARES].weigh(d, i, same[i - first])) }
+        // Each job is a band of columns for one share. They lie one after the other in `far`.
+        let band = std.num.max(ABREAST, 65536 / (rows + 1) / ABREAST * ABREAST)
+        let bands = (stride + band - 1) / band
+        let done = spread(crew, shares.len() * bands) { job =>
+            let from = job % bands * band
+            let to = std.num.min(stride, from + band)
+            let out = far.view_of()[(job / bands * stride + from) * 2..(job / bands * stride + to) * 2].to_vec()
+            upright.add(codes, first + job / bands, last, from, to, first, weights, table, mut out)
+            out
         }
-        mine
+        for job in 0..done.len() {
+            let at = (job / bands * stride + job % bands * band) * 2
+            let _ = std.slice.copy_from(mut far.slice_mut(at, at + done[job].len()), done[job])
+        }
+        first = last
     }
-    let all: Vec<Sums> = []
-    for part in move parts { all.append_move(move part) }
-    all.sort_by { p, q => p.share.cmp(q.share) }
     let n = a.len()
     let out = Likeness { columns: Vec.with_capacity(w), mean: 1.0, nearest: 0.0 }
     let total = 0.0f64
-    for s in all { total += s.identity }
+    for s in sums { total += s.identity }
     if n > 1 { out.mean = 2.0 * total / (n * (n - 1)).to_f64() }
-    for i in 0..d.rows.len() {
+    for i in 0..rows {
         let most = 0.0f64
-        for s in all { most = std.num.max(most, s.nearest[i]) }
+        for s in sums { most = std.num.max(most, s.nearest[i]) }
         out.nearest += most * d.copies[i].to_f64() / n.to_f64()
     }
     for c in 0..w {
-        let far = 0.0f64
+        let apart = 0.0f64
         let weight = 0.0f64
-        for s in all { far += s.far[c]; weight += s.weight[c] }
+        for s in shares { apart += far[(s * stride + c) * 2]; weight += far[(s * stride + c) * 2 + 1] }
         // Four gaps in five are too many to judge by.
-        out.columns.push(if (n - gaps[c]) * 5 <= n { 0.0 } else if weight == 0.0 { 1.0 } else { std.f64.exp(-far / weight) })
+        out.columns.push(if (n - gaps[c]) * 5 <= n { 0.0 } else if weight == 0.0 { 1.0 } else { std.f64.exp(-apart / weight) })
     }
     out
+}
+
+/// The results of `jobs` jobs in order, worked out by at most `threads` threads.
+fn spread<T: std.Portable>(threads: u64, jobs: u64, work: |u64| -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(jobs, std.num.clamp(threads, 1, 64), work)
+}
+
+/// The identity of row `i` with each row before it, and with itself at the end.
+fn alike(codes: [u8], stride: u64, i: u64) -> Vec<f64> {
+    let x = codes[i * stride..(i + 1) * stride]
+    let out = Vec.with_capacity<f64>(i + 1)
+    for j in 0..=i { out.push(identity(x, codes[j * stride..(j + 1) * stride])) }
+    out
+}
+
+/// Takes row `i` into account, and returns what its distance to each row before it counts.
+fn Sums.weigh(mut s: Sums, d: Different, i: u64, same: [f64]) -> Vec<f64> {
+    if d.copies[i] > 1 && same[i] > 0.0 {
+        s.identity += (d.copies[i] * (d.copies[i] - 1) / 2).to_f64()
+        s.nearest[i] = 1.0
+    }
+    let out = Vec.with_capacity<f64>(i)
+    for j in 0..i {
+        // Two rows that have no column in common with a letter add nothing anywhere.
+        if same[j] < 0.0 { out.push(0.0); continue }
+        let pairs = (d.copies[i] * d.copies[j]).to_f64()
+        s.identity += same[j] * pairs
+        s.nearest[i] = std.num.max(s.nearest[i], same[j])
+        s.nearest[j] = std.num.max(s.nearest[j], same[j])
+        out.push((1.0 - same[j]) * pairs)
+    }
+    out
+}
+
+/// The letters in groups of [[ABREAST]] columns, each group from the first row to the last.
+struct Upright { codes: Vec<u8>, rows: u64 }
+
+fn Upright.of(codes: [u8], rows: u64, stride: u64) -> Upright {
+    let u = Upright { codes: Vec.filled(codes.len(), NONE), rows }
+    for g in 0..stride / ABREAST { for i in 0..rows {
+        for k in 0..ABREAST { u.codes[(g * rows + i) * ABREAST + k] = codes[i * stride + g * ABREAST + k] }
+    } }
+    u
+}
+
+/// Adds the pairs of the rows `i`, `i + SHARES` and so on before `last`, each with all rows before it, to the columns
+/// `from` to `to`. `out` has the distance and the weight of each of these. `weights` begin with row `first`.
+fn Upright.add(u: Upright, codes: [u8], i: u64, last: u64, from: u64, to: u64, first: u64, weights: [Vec<f64>], table: Distances, mut out: Vec<f64>) {
+    let stride = codes.len() / u.rows
+    let row = i
+    while row < last {
+        let w = weights[row - first].view_of()
+        let c = from
+        while c < to {
+            let group = u.codes.view_of()[c / ABREAST * u.rows * ABREAST..(c / ABREAST * u.rows + row) * ABREAST]
+            add(codes[row * stride + c..row * stride + c + ABREAST], group, w, table.both, mut out.slice_mut((c - from) * 2, (c - from + ABREAST) * 2))
+            c += ABREAST
+        }
+        row += SHARES
+    }
+}
+
+/// Adds what the letters `x` and those of each row of `group` are apart, by the weight of the row.
+fn add(x: [u8], group: [u8], weights: [f64], table: [simd<f64, 2>; 1024], mut out: [f64]) {
+    let n = weights.len()
+    if x.len() != 8 || group.len() != n * 8 || out.len() != 16 { return }
+    let s: [simd<f64, 2>; 8] = [std.simd.f64x2.splat(0.0); 8]
+    let at: [u64; 8] = [0; 8]
+    for k in 0..8u64 { s[k] = std.simd.f64x2.load_slice(out, k * 2); at[k] = x[k].to_u64() * 32 }
+    for j in 0..n {
+        let w = std.simd.f64x2.splat(weights[j])
+        let y = std.bytes.load_u64_le(group, j * 8)
+        for k in 0..8u64 {
+            let apart = table[(at[k] + ((y >> (8 * k)) & 31)) & 1023]
+            s[k] = std.simd.f64x2.add(s[k], std.simd.f64x2.mul(w, apart))
+        }
+    }
+    for k in 0..8u64 { std.simd.f64x2.store_slice(s[k], mut out, k * 2) }
 }
 
 /// Share of the columns with a letter in either that have the same letter in both. Less than 0 without any.
@@ -152,15 +237,6 @@ fn identity(x: [u8], y: [u8]) -> f64 {
     for n in std.simd.u32x4.to_array(same) { hits += n.to_u64() }
     for n in std.simd.u32x4.to_array(any) { all += n.to_u64() }
     if all == 0 { -1.0 } else { hits.to_f64() / all.to_f64() }
-}
-
-fn Sums.add(mut s: Sums, x: [u8], y: [u8], weight: f64, table: Distances) {
-    if weight == 0.0 { return }
-    for c in 0..s.far.len() {
-        let pair = x[c].to_u64() * 21 + y[c].to_u64()
-        s.far[c] += weight * table.far[pair]
-        s.weight[c] += weight * table.both[pair]
-    }
 }
 
 /// What `automated1` picks for `n` sequences.
