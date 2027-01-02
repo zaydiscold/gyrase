@@ -224,7 +224,7 @@ fn translate(a: TranslateArgs, mut out: std.bytes.Bytes)
 }
 
 fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, gyrase.stream.Broken, gyrase.command.Refused } {
     if a.size < 1 || a.size > 31 { fail gyrase.command.Refused { why: "--size must be 1 to 31" } }
     let input = gyrase.stream.Input.open(a.file)?
@@ -233,15 +233,7 @@ fn kmers(a: KmersArgs, mut out: std.bytes.Bytes)
     let rec = gyrase.fastx.Record.new()
     let table = gyrase.kmer.Table.new(a.size)
     while reader.next(input, mut rec)? { table.add(rec.seq) }
-    let entries = table.entries()
-    let n = if a.top == 0 { entries.len() } else { std.num.min(a.top, entries.len()) }
-    for i in 0..n {
-        gyrase.kmer.spell(entries[i].kmer, a.size, mut out)
-        out.push_byte('\t')
-        out.push_u64(entries[i].count)
-        out.push_byte('\n')
-        if !gyrase.command.flush(mut out)? { return }
-    }
+    table.ranking().print(a.top, mut out)?
 }
 
 fn align(a: AlignArgs, mut out: std.bytes.Bytes)

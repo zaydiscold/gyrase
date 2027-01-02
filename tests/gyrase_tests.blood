@@ -289,32 +289,111 @@ test "n50 of known lists" {
     assert n50([1, 1, 1], 3) == 1
 }
 
-test "k-mers fold strands together and skip N" {
-    let t = gyrase.kmer.Table.new(3)
-    t.add(b"AAANTTT")
-    let e = t.entries()
-    assert e.len() == 1 && e[0].count == 2
+/// What `kmers` prints for these sequences, when batches have `least` to `most` letters.
+fn counted(seqs: [Vec<u8>], k: u64, least: u64, most: u64, top: u64) -> str
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let t = gyrase.kmer.Table.with_batches(k, least, most)
+    for s in seqs { t.add(s) }
     let out = std.bytes.Bytes.new()
-    gyrase.kmer.spell(e[0].kmer, 3, mut out)
-    assert text(out) == "AAA"
+    t.ranking().print(top, mut out)?
+    text(out)
 }
 
-test "k-mer totals survive table growth and do not depend on the strand" {
-    let v: Vec<u8> = []
-    let x = 7u64
-    for _ in 0..5000 {
-        x = (x * 1103515245 + 12345) % 2147483648
-        v.push(b"ACGT"[(x >> 16) % 4])
+/// The same, the plain way: one k-mer after the other into a map.
+fn counted_plainly(seqs: [Vec<u8>], k: u64, top: u64) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for s in seqs {
+        for i in 0..s.len().saturating_sub(k - 1) {
+            let fwd = std.text.ascii_upper_str(text(s[i..i + k])).replace("U", "T")
+            let whole = true
+            for j in 0..k { if gyrase.dna.code2(fwd.byte(j)) == 4 { whole = false } }
+            if !whole { continue }
+            let rev = rc(fwd)
+            let key = if fwd < rev { fwd } else { rev }
+            let n = counts.get_cloned(key) ?? 0
+            counts.insert(move key, n + 1)
+        }
     }
-    let a = gyrase.kmer.Table.new(31)
-    a.add(v)
-    let b = gyrase.kmer.Table.new(31)
-    b.add(rc(v))
-    let ea = a.entries()
-    let sum = 0u64
-    for e in ea { sum += e.count }
-    assert sum == 4970
-    assert ea == b.entries()
+    let all: Vec<(str, u64)> = []
+    counts.for_each { key, n => all.push((key.clone(), n)) }
+    all.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let out = ""
+    for i in 0..if top == 0 { all.len() } else { std.num.min(top, all.len()) } { out.push("${all[i].0}\t${all[i].1}\n") }
+    out
+}
+
+test "k-mers fold strands together and skip N" {
+    provide { std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        assert counted([b"AAANTTT".to_vec()], 3, 100, 100, 0)? == "AAA\t2\n"
+        assert counted([b"AAAN".to_vec(), b"AA".to_vec()], 10, 100, 100, 0)? == "" && counted([], 4, 100, 100, 0)? == ""
+    }
+}
+
+test "k-mers are those of a plain count, whatever the batches" (seed: u64, mut random: std.Tape) {
+    let seqs: Vec<Vec<u8>> = []
+    let kinds: [u8] = match random.pick(4) { 0 => b"ACGT", 1 => b"AAAT", 2 => b"ACGTUacgtuN", _ => b"A" }
+    for _ in 0..random.pick(6) {
+        let s: Vec<u8> = []
+        for _ in 0..random.pick(300) { s.push(kinds[random.pick(kinds.len())]) }
+        // Repeats, and the other strand of them.
+        if seqs.len() > 0 && random.pick(3) == 0 { for b in std.bytes.of_str(rc(seqs[random.pick(seqs.len())])) { s.push(b) } }
+        seqs.push(s)
+    }
+    let k = [1u64, 3, 9, 10, 12, 16, 21, 31][random.pick(8)]
+    let top = [0u64, 1, 7, 100][random.pick(4)]
+    let want = counted_plainly(seqs, k, top)
+    provide { std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (least, most) in [(20u64, 20u64), (40, 90), (1, 200), (5000, 5000)] { assert counted(seqs, k, least, most, top)? == want }
+    }
+}
+
+/// The windows of `v` as numbers, the smaller of both strands, sorted and counted.
+fn counted_by_sorting(v: [u8], k: u64) -> Vec<u8> {
+    let words = Vec.with_capacity<u64>(v.len())
+    for i in 0..v.len() + 1 - k {
+        let fwd = 0u64
+        let rev = 0u64
+        for j in 0..k {
+            fwd = fwd * 4 + gyrase.dna.code2(v[i + j]).to_u64()
+            rev = rev * 4 + 3 - gyrase.dna.code2(v[i + k - 1 - j]).to_u64()
+        }
+        words.push(std.num.min(fwd, rev))
+    }
+    words.sort()
+    let all: Vec<(u64, u64)> = []
+    for w in words {
+        let last = all.len()
+        if last > 0 && all[last - 1].0 == w { all[last - 1].1 += 1 } else { all.push((w, 1)) }
+    }
+    all.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let out = std.bytes.Bytes.new()
+    for (w, n) in all {
+        for j in 0..k { out.push_byte(b"ACGT"[(w >> (2 * (k - 1 - j))) & 3]) }
+        out.push_str("\t$n\n")
+    }
+    out.into_vec()
+}
+
+// On real threads, because it is large: enough for several pieces, heaps for every pass of the sort and a few merges.
+test "many k-mers on many threads are those of a sorted list" {
+    let seed = 11u64
+    let v = letters_from(mut seed, 600000, 4)
+    for i in 0..v.len() { v[i] = match v[i] { 'R' => 'C', 'N' => 'G', 'D' => 'T', _ => 'A' } }
+    for i in 300000..400000u64 { v[i] = v[i - 300000] }
+    for k in [10u64, 21, 31] {
+        let want = counted_by_sorting(v, k)
+        for most in [250000u64, 4194304] {
+            provide { std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+                let t = gyrase.kmer.Table.with_batches(k, most, most)
+                t.add(v)
+                let rest = std.bytes.Bytes.new()
+                t.ranking().print(0, mut rest)?
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(rest)?
+                assert std.sys.Stdio.Capture.stdout_bytes() == want
+            }
+        }
+    }
 }
 
 const DNA: gyrase.align.Scoring = gyrase.align.Scoring.Dna { same: 2, differ: -3 }
