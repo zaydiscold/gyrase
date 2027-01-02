@@ -55,7 +55,9 @@ pub struct Reader {
     priv zipped: bool,
     priv gzip: std.compress.gzip.Decoder,
     priv raw: std.bytes.Bytes,
-    priv plain: Vec<u8>,
+    /// Bytes of a compressed file that have not been read yet, and those that have.
+    priv packed: u64,
+    priv taken: u64,
     priv bgzip: bool,
     priv tail: std.bytes.Bytes,
     priv left: u64,
@@ -83,7 +85,8 @@ pub fn Reader.start(input: Input, path: str) -> Reader
         zipped: false,
         gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }),
         raw: std.bytes.Bytes.new(),
-        plain: [],
+        packed: 0,
+        taken: 0,
         bgzip: false,
         tail: std.bytes.Bytes.new(),
         left: input.size()?,
@@ -93,6 +96,8 @@ pub fn Reader.start(input: Input, path: str) -> Reader
     let head = r.buf.view_of()
     if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
         r.zipped = true
+        r.packed = r.left
+        r.taken = head.len()
         r.left = 0
         r.bgzip = head.len() >= 18 && (head[3] & 4) != 0 && head[12] == 'B' && head[13] == 'C'
         r.raw = std.mem.replace(mut r.buf, std.bytes.Bytes.with_capacity(WINDOW * 2))
@@ -141,7 +146,7 @@ pub fn Reader.next(mut r: Reader, input: Input, mut rec: gyrase.fastx.Record) ->
                 r.cur.at = 0
                 // On a Mac, Blood moves a large buffer each time it grows, and both copies count. A sequence this long
                 // may go on to the end of the file, so make room for that once. Pages that stay unused cost nothing.
-                if rec.seq.len() >= WINDOW / 2 { make_room(mut rec.seq, r.buf.len() + r.left) }
+                if rec.seq.len() >= WINDOW / 2 { make_room(mut rec.seq, r.buf.len() + if r.zipped { r.hidden() } else { r.left }) }
                 r.more(input)?
             },
         }
@@ -172,6 +177,15 @@ fn Reader.more(mut r: Reader, input: Input)
         // Hand over what a slow pipe has given rather than waiting for a full window.
         if r.buf.len() * 2 >= goal { return }
     }
+}
+
+/// About how much the rest of a compressed file holds, if it goes on as it began. Of a pipe, only what has been read
+/// counts.
+fn Reader.hidden(r: Reader) -> u64 {
+    let used = r.taken - std.num.min(r.taken, r.gzip.staged_input())
+    if used == 0 { return 0 }
+    let share = (r.packed + r.taken - used).to_f64() / used.to_f64()
+    std.num.min((r.gzip.bytes_out().to_f64() * share * 1.1).to_u64(), AHEAD)
 }
 
 /// Gives `b` room for `more` bytes, up to [[AHEAD]].
@@ -216,23 +230,29 @@ fn Reader.unzip(mut r: Reader, input: Input, first: bool)
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.compress.gzip.Error } {
     let want = std.num.max(WINDOW, r.buf.len())
+    if r.buf.len() > WINDOW { make_room(mut r.buf, std.num.max(want, r.hidden())) }
+    let goal = r.buf.len() + want
     let fresh = first
-    r.plain.clear()
-    while r.plain.len() < want {
-        let room = want - r.plain.len()
+    // Unpacked straight into the buffer, which is the only copy.
+    let out = std.mem.replace(mut r.buf, std.bytes.Bytes.new()).into_vec()
+    while out.len() < goal {
+        let room = goal - out.len()
         if !fresh {
-            let (_, drained) = r.gzip.push_bounded(b"", room, mut r.plain)?
+            let (_, drained) = r.gzip.push_bounded(b"", room, mut out)?
             if drained > 0 { continue }
             r.raw.clear()
             r.raw.reserve(ZIPPED)
-            if read_named(input, r.path, mut r.raw)? == 0 {
-                if r.gzip.finish_bounded(room, mut r.plain)? == 0 { r.last = true; break }
+            let n = read_named(input, r.path, mut r.raw)?
+            r.packed = r.packed.saturating_sub(n)
+            r.taken += n
+            if n == 0 {
+                if r.gzip.finish_bounded(room, mut out)? == 0 { r.last = true; break }
                 continue
             }
             r.keep_tail()
         }
         fresh = false
-        let _ = r.gzip.push_bounded(r.raw, room, mut r.plain)?
+        let _ = r.gzip.push_bounded(r.raw, room, mut out)?
     }
-    r.buf.push_bytes(r.plain)
+    r.buf = std.bytes.Bytes.from_vec(move out)
 }

@@ -536,7 +536,14 @@ test "sequences longer than a window arrive whole, wrapped or on one line" {
             gyrase.fastx.write_fasta(b"b", b, width, mut file)
             gyrase.fastx.write_fasta(b"c", b"ACGT", width, mut file)
             std.sys.Fs.write("/long.fa", file.view_of().to_vec())?
-            assert long_records("/long.fa", [a, b, b"ACGT"])? == "a:2500000:true|b:1048576:true|c:4:true|"
+            // Packed in one member, and in two that meet inside of a sequence.
+            std.sys.Fs.write("/long.fa.gz", std.compress.gzip.compress_level(file, 1))?
+            let two = std.compress.gzip.compress_level(file.view_of()[0..1300000], 1)
+            two.append_copy(std.compress.gzip.compress_level(file.view_of()[1300000..file.len()], 1))
+            std.sys.Fs.write("/two.fa.gz", two)?
+            for path in ["/long.fa", "/long.fa.gz", "/two.fa.gz"] {
+                assert long_records(path, [a, b, b"ACGT"])? == "a:2500000:true|b:1048576:true|c:4:true|"
+            }
         }
     }
 }
