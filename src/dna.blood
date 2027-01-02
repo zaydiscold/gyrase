@@ -100,18 +100,20 @@ const CODES: [Row; 27] = [
     Row { table: 33, amino: b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG", starts: "TTG CTG ATG GTG" }, // Cephalodiscidae Mitochondrial
 ]
 
-/// A genetic code, indexed by first*16 + second*4 + third with A C G T = 0 1 2 3.
-pub struct Code { amino: [u8; 64], starts: [bool; 64] }
+/// A genetic code, indexed by first*16 + second*4 + third with A C G T = 0 1 2 3. `any` has the answer for every
+/// three sets of bases, as [[base_set]] gives them, indexed by first*256 + second*16 + third.
+pub struct Code { amino: [u8; 64], starts: [bool; 64], any: [u8; 4096], sets: [u8; 256] }
 
 /// The code with this number at NCBI, 1 for the standard one.
 pub fn Code.of(table: u64) -> Option<Code> {
     for row in CODES {
         if row.table != table { continue }
-        let code = Code { amino: [0; 64], starts: [false; 64] }
+        let code = Code { amino: [0; 64], starts: [false; 64], any: [0; 4096], sets: [0; 256] }
         for i in 0..64u64 { code.amino[place(b"TCAG"[i / 16], b"TCAG"[i / 4 % 4], b"TCAG"[i % 4])] = row.amino[i] }
         let s = std.bytes.of_str(row.starts)
         let at = 0u64
         while at + 3 <= s.len() { code.starts[place(s[at], s[at + 1], s[at + 2])] = true; at += 4 }
+        code.spread()
         return .Some(code)
     }
     .None
@@ -137,29 +139,50 @@ pub fn base_set(b: u8) -> u8 {
     }
 }
 
-/// Translates one codon. An ambiguous codon still gives its amino acid when every reading
-/// agrees, `B`/`Z`/`J` for the D/N, E/Q and I/L pairs, and `X` otherwise.
-pub fn Code.codon(code: Code, a: u8, b: u8, c: u8) -> u8 {
-    let sa = base_set(a)
-    let sb = base_set(b)
-    let sc = base_set(c)
-    let seen: u32 = 0
-    let stop = false
-    for i in 0..64u64 {
-        if (sa >> (i / 16).to_u8()) & 1 == 1 && (sb >> (i / 4 % 4).to_u8()) & 1 == 1 && (sc >> (i % 4).to_u8()) & 1 == 1 {
-            let aa = code.amino[i]
-            if aa == '*' { stop = true } else { seen = seen | (1u32 << (aa - 'A').to_u32()) }
+const STOP: u32 = 1u32 << 31
+
+/// Fills in `any`. What a set of codons can mean is what its two parts can mean together.
+fn Code.spread(mut code: Code) {
+    for i in 0..256u64 { code.sets[i] = base_set(i.to_u8()) }
+    let seen: [u32; 4096] = [0; 4096]
+    for i in 1..4096u64 {
+        let (a, b, c) = (i >> 8, (i >> 4) & 15, i & 15)
+        if a == 0 || b == 0 || c == 0 { continue }
+        // Without its lowest base, and with that alone.
+        let rest = i
+        let one = i
+        if a & (a - 1) != 0 { rest = i & ~(lowest(a) << 8); one = (lowest(a) << 8) | (i & 255) }
+        else if b & (b - 1) != 0 { rest = i & ~(lowest(b) << 4); one = (lowest(b) << 4) | (i & 0xf0f) }
+        else if c & (c - 1) != 0 { rest = i & ~lowest(c); one = lowest(c) | (i & 0xff0) }
+        else {
+            let aa = code.amino[base_number(a) * 16 + base_number(b) * 4 + base_number(c)]
+            seen[i] = if aa == '*' { STOP } else { bit(aa) }
+            continue
         }
+        seen[i] = seen[rest] | seen[one]
     }
-    if stop { return if seen == 0 { '*' } else { 'X' } }
-    if seen == 0 { return 'X' }
-    for i in 0..26u64 {
-        if seen == 1u32 << i.to_u32() { return 'A' + i.to_u8() }
-    }
+    for i in 0..4096u64 { code.any[i] = verdict(seen[i]) }
+}
+
+fn lowest(set: u64) -> u64 { if set & 1 != 0 { 1 } else if set & 2 != 0 { 2 } else if set & 4 != 0 { 4 } else { 8 } }
+
+fn base_number(set: u64) -> u64 { match set { 1 => 0, 2 => 1, 4 => 2, _ => 3 } }
+
+/// The one letter for everything that a codon can mean, which is a bit for each amino acid and [[STOP]].
+fn verdict(seen: u32) -> u8 {
+    if seen == STOP { return '*' }
+    for i in 0..26u64 { if seen == 1u32 << i.to_u32() { return 'A' + i.to_u8() } }
     if seen == bit('D') | bit('N') { return 'B' }
     if seen == bit('E') | bit('Q') { return 'Z' }
     if seen == bit('I') | bit('L') { return 'J' }
     'X'
+}
+
+/// Translates one codon. An ambiguous codon still gives its amino acid when every reading
+/// agrees, `B`/`Z`/`J` for the D/N, E/Q and I/L pairs, and `X` otherwise.
+@inline
+pub fn Code.codon(code: Code, a: u8, b: u8, c: u8) -> u8 {
+    code.any[(code.sets[a.to_u64()].to_u64() << 8) | (code.sets[b.to_u64()].to_u64() << 4) | code.sets[c.to_u64()].to_u64()]
 }
 
 fn bit(aa: u8) -> u32 { 1u32 << (aa - 'A').to_u32() }
@@ -170,20 +193,73 @@ pub fn Code.starts_with(code: Code, seq: [u8]) -> bool {
     code.starts[place(seq[0], seq[1], seq[2])]
 }
 
+/// Where the first, second and third letters of 16 codons are in three vectors. 255 is in none.
+const PICK: [[u8; 16]; 9] = [
+    b"\x00\x03\x06\x09\x0c\x0f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\xff\x02\x05\x08\x0b\x0e\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x04\x07\x0a\x0d",
+    b"\x01\x04\x07\x0a\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\x00\x03\x06\x09\x0c\x0f\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x05\x08\x0b\x0e",
+    b"\x02\x05\x08\x0b\x0e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\x01\x04\x07\x0a\x0d\xff\xff\xff\xff\xff\xff",
+    b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x03\x06\x09\x0c\x0f",
+]
+
+/// The letters A C G T U at their lowest four bits, and 255 where there is none.
+const PLAIN: [u8; 16] = b"\xffA\xffCTU\xffG\xff\xff\xff\xff\xff\xff\xff\xff"
+
 /// Appends the translation of `seq` starting at `offset`. A trailing partial codon is dropped.
+///
+/// Sixteen codons at a time where all letters are A C G T/U, and one at a time where some are not.
 pub fn Code.translate(code: Code, seq: [u8], offset: u64, mut out: std.bytes.Bytes) {
-    out.reserve(seq.len() / 3 + 1)
+    if seq.len() < offset + 3 { return }
+    let n = (seq.len() - offset) / 3
+    let from = out.len()
+    out.resize(from + n, 0)
+    let dst = out.slice_mut(from, from + n)
+    let pick: [simd<u8, 16>; 9] = [std.simd.u8x16.splat(0); 9]
+    for i in 0..9u64 { pick[i] = std.simd.u8x16.from_array(PICK[i]) }
+    // The number of a base is shifted to its place in the number of the codon already.
+    let first = std.simd.u8x16.from_array(b"\0\0\0\x10\x30\x30\0\x20\0\0\0\0\0\0\0\0")
+    let second = std.simd.u8x16.from_array(b"\0\0\0\x04\x0c\x0c\0\x08\0\0\0\0\0\0\0\0")
+    let third = std.simd.u8x16.from_array(b"\0\0\0\x01\x03\x03\0\x02\0\0\0\0\0\0\0\0")
+    let plain = std.simd.u8x16.from_array(PLAIN)
+    let low = std.simd.u8x16.splat(15)
+    let fold = std.simd.u8x16.splat(0xdf)
+    let amino: [u8] = code.amino
+    let (t0, t1) = (std.simd.u8x16.load(amino, 0), std.simd.u8x16.load(amino, 16))
+    let (t2, t3) = (std.simd.u8x16.load(amino, 32), std.simd.u8x16.load(amino, 48))
+    let (c16, c32, c48) = (std.simd.u8x16.splat(16), std.simd.u8x16.splat(32), std.simd.u8x16.splat(48))
     let i = offset
-    while i + 3 <= seq.len() {
-        let a = code2(seq[i])
-        let b = code2(seq[i + 1])
-        let c = code2(seq[i + 2])
-        if (a | b | c) < 4 {
-            out.push_byte(code.amino[(a * 16 + b * 4 + c).to_u64()])
-        } else {
-            out.push_byte(code.codon(seq[i], seq[i + 1], seq[i + 2]))
+    let j = 0u64
+    while j < n {
+        let stop = n
+        if j + 16 <= n {
+            let u = std.simd.u8x16.load(seq, i)
+            let v = std.simd.u8x16.load(seq, i + 16)
+            let w = std.simd.u8x16.load(seq, i + 32)
+            let a = std.simd.u8x16.swizzle(u, pick[0]) | std.simd.u8x16.swizzle(v, pick[1]) | std.simd.u8x16.swizzle(w, pick[2])
+            let b = std.simd.u8x16.swizzle(u, pick[3]) | std.simd.u8x16.swizzle(v, pick[4]) | std.simd.u8x16.swizzle(w, pick[5])
+            let c = std.simd.u8x16.swizzle(u, pick[6]) | std.simd.u8x16.swizzle(v, pick[7]) | std.simd.u8x16.swizzle(w, pick[8])
+            let good = (std.simd.u8x16.swizzle(plain, a & low) == (a & fold)) & (std.simd.u8x16.swizzle(plain, b & low) == (b & fold))
+                & (std.simd.u8x16.swizzle(plain, c & low) == (c & fold))
+            if std.simd.boolx16.all(good) {
+                let at = std.simd.u8x16.swizzle(first, a & low) | std.simd.u8x16.swizzle(second, b & low) | std.simd.u8x16.swizzle(third, c & low)
+                let aa = std.simd.u8x16.swizzle(t0, at) | std.simd.u8x16.swizzle(t1, std.simd.u8x16.wrapping_sub(at, c16))
+                    | std.simd.u8x16.swizzle(t2, std.simd.u8x16.wrapping_sub(at, c32)) | std.simd.u8x16.swizzle(t3, std.simd.u8x16.wrapping_sub(at, c48))
+                std.simd.u8x16.store(aa, mut dst, j)
+                i += 48
+                j += 16
+                continue
+            }
+            stop = j + 16
         }
-        i += 3
+        while j < stop {
+            dst[j] = code.codon(seq[i], seq[i + 1], seq[i + 2])
+            i += 3
+            j += 1
+        }
     }
 }
 

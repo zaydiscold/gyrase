@@ -209,6 +209,58 @@ test "translation" {
     assert aa(b"GGNRAYTARNNNA") == "GB*X"
 }
 
+/// A codon the plain way: what all of the 64 codons that fit it mean.
+fn by_reading(code: gyrase.dna.Code, a: u8, b: u8, c: u8) -> u8 {
+    let (sa, sb, sc) = (gyrase.dna.base_set(a), gyrase.dna.base_set(b), gyrase.dna.base_set(c))
+    let found: Set<u8> = Set.new()
+    for i in 0..64u64 {
+        if (sa >> (i / 16).to_u8()) & 1 == 1 && (sb >> (i / 4 % 4).to_u8()) & 1 == 1 && (sc >> (i % 4).to_u8()) & 1 == 1 {
+            let _ = found.insert(code.amino[i])
+        }
+    }
+    if found.len() == 1 { return found.items_view()[0] }
+    if found.len() == 2 {
+        let pairs: [(u8, u8, u8); 3] = [('D', 'N', 'B'), ('E', 'Q', 'Z'), ('I', 'L', 'J')]
+        for (x, y, both) in pairs {
+            if found.contains(x) && found.contains(y) { return both }
+        }
+    }
+    'X'
+}
+
+test "every codon of every code means what its readings mean" {
+    let letters = b"ACGTRYSWKMBDHVNUacgtun-*Z"
+    for number in [1u64, 2, 3, 6, 12, 14, 15, 16, 22, 23, 24, 26, 29, 30, 31, 32, 33] {
+        let .Some(code) = gyrase.dna.Code.of(number) else { assert false; return }
+        for a in letters { for b in letters { for c in letters { assert code.codon(a, b, c) == by_reading(code, a, b, c) } } }
+    }
+}
+
+/// Mostly plain letters, in runs long enough for vectors, and now and then any byte.
+fn mixed_dna(mut random: std.Tape, most: u64) -> Vec<u8> {
+    let rare = random.pick(3)
+    let v: Vec<u8> = []
+    for _ in 0..random.pick(most) {
+        v.push(if rare > 0 && random.pick(if rare == 1 { 60 } else { 4 }) == 0 { random.pick(256).to_u8() } else { b"ACGTUacgtuACGTACGTNn"[random.pick(if rare == 2 { 20 } else { 18 })] })
+    }
+    v
+}
+
+test "translation in vectors is translation by codon" (seed: u64, mut random: std.Tape) {
+    let seq = mixed_dna(mut random, 400)
+    let .Some(code) = gyrase.dna.Code.of([1u64, 2, 11, 31][random.pick(4)]) else { assert false; return }
+    for offset in 0..4u64 {
+        let made = std.bytes.Bytes.new()
+        made.push_str("before")
+        code.translate(seq, offset, mut made)
+        let want = std.bytes.Bytes.new()
+        want.push_str("before")
+        let i = offset
+        while i + 3 <= seq.len() { want.push_byte(by_reading(code, seq[i], seq[i + 1], seq[i + 2])); i += 3 }
+        assert made.view_of() == want.view_of()
+    }
+}
+
 test "vector counts match a plain loop" (seed: u64, mut random: std.Tape) {
     let v: Vec<u8> = []
     for _ in 0..random.pick(80) { v.push(random.pick(128).to_u8()) }
