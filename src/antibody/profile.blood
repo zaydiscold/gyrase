@@ -14,7 +14,20 @@ pub fn species(id: u64) -> str {
     }
 }
 
-pub struct Database { priv bytes: Vec<u8>, priv odds: Vec<f64> }
+/// The costs of the seven ways from one place to the next, for sixteen profiles.
+struct Ways { mm: simd<i16,16>, mi: simd<i16,16>, md: simd<i16,16>, im: simd<i16,16>, ii: simd<i16,16>, dm: simd<i16,16>, dd: simd<i16,16> }
+
+/// Two groups of sixteen profiles side by side in `letters` and `ways`, for the screen. `costs` and `odds` have the
+/// same numbers for one profile after the other: 21 rows for the letters and 7 for the ways, of 129 places each.
+pub struct Database { priv bytes: Vec<u8>, priv letters: Vec<simd<i16,16>>, priv ways: Vec<Ways>, priv costs: Vec<i32>, priv odds: Vec<f64> }
+
+/// The numbers of eight profiles, and those of the next eight, which are a group further on.
+fn both(bytes: [u8], at: u64) -> simd<i16,16> {
+    let all: [i16;16] = [0;16]
+    for k in 0..8u64 { all[k] = std.bytes.load_i16_le(bytes,at+k*2); all[k+8] = std.bytes.load_i16_le(bytes,at+GROUP+k*2) }
+    std.simd.i16x16.from_array(all)
+}
+
 pub fn database(move bytes: Vec<u8>) -> Database fails { std.Malformed } {
     if bytes.len() != 4 + GROUP * 4 || bytes.view_of()[0..4] != b"ABP2" { fail std.Malformed { at: 0 } }
     let odds = Vec.with_capacity<f64>(29*28*129)
@@ -32,44 +45,58 @@ pub fn database(move bytes: Vec<u8>) -> Database fails { std.Malformed } {
             odds.push(std.f64.exp(v.to_f64()/4096.0))
         }
     }
-    Database { bytes: packed.into_vec(), odds }
-}
-
-@derive(Copy)
-struct Cell { m: simd<i16,8>, ins: simd<i16,8>, del: simd<i16,8> }
-
-@inline
-fn add(x: simd<i16,8>, db: [u8], at: u64) -> simd<i16,8> {
-    std.simd.i16x8.sat_add(x, std.simd.i16x8.load(db, at))
-}
-
-@inline
-fn hi(x: simd<i16,8>, y: simd<i16,8>) -> simd<i16,8> { std.simd.i16x8.max(x,y) }
-
-/// One vector lane per profile. The query residue selects the full row of emissions.
-fn screen(db: [u8], seq: [u8], base: u64) -> [i16;8] {
-    let z = std.simd.i16x8.splat(0)
-    let empty = Cell { m: z, ins: z, del: z }
-    let row = [empty;129]
-    let best = z
-    for aa in seq {
-        let emit = base + aa.to_u64() * STRIDE
-        let diag = empty
-        let left = empty
-        for p in 1..129u64 {
-            let up = row[p]
-            let at = base + 21 * STRIDE + (p - 1) * 16
-            let prev = hi(hi(z,add(diag.m,db,at)),hi(add(diag.ins,db,at+3*STRIDE),add(diag.del,db,at+5*STRIDE)))
-            let m = add(prev,db,emit+p*16)
-            let ins = hi(add(up.m,db,at+16+STRIDE),add(up.ins,db,at+16+4*STRIDE))
-            let del = hi(add(left.m,db,at+2*STRIDE),add(left.del,db,at+6*STRIDE))
-            best = hi(best,m)
-            left = Cell { m, ins, del }
-            row[p] = left
-            diag = up
+    let costs = Vec.with_capacity<i32>(29*28*129)
+    for id in 0..29u64 { for j in 0..28*129u64 { costs.push(cost(packed,4+(id/8)*GROUP+(id%8)*2+j*16)) } }
+    let letters = Vec.with_capacity<simd<i16,16>>(2*21*129)
+    let ways: Vec<Ways> = []
+    for g in 0..2u64 {
+        for j in 0..21*129u64 { letters.push(both(packed,4+g*2*GROUP+j*16)) }
+        for p in 0..128u64 {
+            let at = 4+g*2*GROUP+21*STRIDE+p*16
+            ways.push(Ways {
+                mm: both(packed,at), mi: both(packed,at+16+STRIDE), md: both(packed,at+2*STRIDE), im: both(packed,at+3*STRIDE),
+                ii: both(packed,at+16+4*STRIDE), dm: both(packed,at+5*STRIDE), dd: both(packed,at+6*STRIDE),
+            })
         }
     }
-    std.simd.i16x8.to_array(best)
+    Database { bytes: packed.into_vec(), letters, ways, costs, odds }
+}
+
+@inline
+fn add(x: simd<i16,16>, y: simd<i16,16>) -> simd<i16,16> { std.simd.i16x16.sat_add(x,y) }
+
+@inline
+fn hi(x: simd<i16,16>, y: simd<i16,16>) -> simd<i16,16> { std.simd.i16x16.max(x,y) }
+
+/// One vector lane per profile. The query residue selects the full row of emissions.
+fn screen(db: Database, seq: [u8], g: u64) -> [i16;16] {
+    let z = std.simd.i16x16.splat(0)
+    // The last row: the best path that ends in a match, in an insertion and in a deletion.
+    let ms = [z;128]
+    let ns = [z;128]
+    let ds = [z;128]
+    let best = z
+    let ways = db.ways.view_of()[g*128..g*128+128]
+    for aa in seq {
+        let from = (g*21+aa.to_u64())*129+1
+        let emit = db.letters.view_of()[from..from+128]
+        let (diag_m, diag_n, diag_d) = (z, z, z)
+        let (m, del) = (z, z)
+        for p in 0..128u64 {
+            let (up_m, up_n, up_d) = (ms[p], ns[p], ds[p])
+            let prev = hi(hi(z,add(diag_m,ways[p].mm)),hi(add(diag_n,ways[p].im),add(diag_d,ways[p].dm)))
+            del = hi(add(m,ways[p].md),add(del,ways[p].dd))
+            m = add(prev,emit[p])
+            best = hi(best,m)
+            ms[p] = m
+            ns[p] = hi(add(up_m,ways[p].mi),add(up_n,ways[p].ii))
+            ds[p] = del
+            diag_m = up_m
+            diag_n = up_n
+            diag_d = up_d
+        }
+    }
+    std.simd.i16x16.to_array(best)
 }
 
 @derive(Copy)
@@ -80,8 +107,9 @@ fn cost(db: [u8], at: u64) -> i32 { std.bytes.load_i16_le(db,at).to_i32() }
 /// Each position corresponds to one input residue. Repeated states denote insertions.
 pub struct Domain { id: u64, chain: u8, start: u64, states: Vec<u64>, score: i32 }
 
-fn trace(db: [u8], seq: [u8], id: u64, offset: u64) -> Domain {
-    let base = 4 + (id / 8) * GROUP + (id % 8) * 2
+fn trace(db: Database, seq: [u8], id: u64, offset: u64) -> Domain {
+    let costs = db.costs.view_of()[id*28*129..(id+1)*28*129]
+    let way = costs[21*129..28*129]
     let empty = Single { m: 0, ins: 0, del: 0 }
     let row = [empty;129]
     let marks = std.bytes.Bytes.zeroed(129*seq.len()).into_vec()
@@ -89,28 +117,28 @@ fn trace(db: [u8], seq: [u8], id: u64, offset: u64) -> Domain {
     let end = 0u64
     let last = 0u64
     for i in 1..=seq.len() {
-        let emit = base + seq[i-1].to_u64()*STRIDE
+        let emit = costs[seq[i-1].to_u64()*129..seq[i-1].to_u64()*129+129]
+        let mark = marks.slice_mut((i-1)*129,i*129)
         let diag = empty
         let left = empty
         for p in 1..129u64 {
-            let at = base + 21*STRIDE + (p-1)*16
             let up = row[p]
             let flag = 1u8
-            let prev = diag.m + cost(db,at)
-            let im = diag.ins + cost(db,at+3*STRIDE)
-            let dm = diag.del + cost(db,at+5*STRIDE)
+            let prev = diag.m + way[p-1]
+            let im = diag.ins + way[3*129+p-1]
+            let dm = diag.del + way[5*129+p-1]
             if im > prev { prev = im; flag = 2 }
             if dm > prev { prev = dm; flag = 3 }
             if prev <= 0 { prev = 0; flag = 0 }
-            let m = prev + cost(db,emit+p*16)
-            let ins = up.m + cost(db,at+16+STRIDE)
-            let more = up.ins + cost(db,at+16+4*STRIDE)
+            let m = prev + emit[p]
+            let ins = up.m + way[129+p]
+            let more = up.ins + way[4*129+p]
             if more > ins { ins = more; flag = flag | 4 }
-            let del = left.m + cost(db,at+2*STRIDE)
-            let ext = left.del + cost(db,at+6*STRIDE)
+            let del = left.m + way[2*129+p-1]
+            let ext = left.del + way[6*129+p-1]
             if ext > del { del = ext; flag = flag | 8 }
             if m > score { score = m; end = i; last = p }
-            marks[(i-1)*129+p] = flag
+            mark[p] = flag
             left = Single { m, ins, del }
             row[p] = left
             diag = up
@@ -144,11 +172,11 @@ pub fn domains(db: Database, raw: [u8], threshold: i32) -> Vec<Domain> {
         let scores_all = [0i32;32]
         let best = 0i32
         let id = 0u64
-        for g in 0..4u64 {
-            let scores = screen(db.bytes,part,4+g*GROUP)
-            for k in 0..std.num.min(8u64,29-g*8) {
-                scores_all[g*8+k] = scores[k].to_i32()
-                if scores[k].to_i32() > best { id = g*8+k; best = scores[k].to_i32() }
+        for g in 0..2u64 {
+            let scores = screen(db,part,g)
+            for k in 0..std.num.min(16u64,29-g*16) {
+                scores_all[g*16+k] = scores[k].to_i32()
+                if scores[k].to_i32() > best { id = g*16+k; best = scores[k].to_i32() }
             }
         }
         if best < threshold || best == 0 {
@@ -158,15 +186,9 @@ pub fn domains(db: Database, raw: [u8], threshold: i32) -> Vec<Domain> {
         let close = 0u64
         for k in 0..29u64 { if scores_all[k]+320 >= best { close += 1 } }
         if close > 1 {
-            let spare = empty_path()
-            let high = -1e10f64
-            for k in 0..29u64 {
-                if scores_all[k]+320 < best { continue }
-                let value = forward(db.odds,part,k,false,mut spare)
-                if value > high { high = value; id = k }
-            }
+            id = closest(db,part,scores_all,best,id)
         }
-        let h = trace(db.bytes,part,id,span.lo)
+        let h = trace(db,part,id,span.lo)
         if h.states.is_empty() { continue }
         if end < span.hi && h.start >= end-224 {
             // Split at the candidate boundary, never in the preceding domain.
@@ -176,8 +198,7 @@ pub fn domains(db: Database, raw: [u8], threshold: i32) -> Vec<Domain> {
         }
         let from = std.num.max(h.start,span.lo+8)-8
         let until = std.num.min(h.start+h.states.len()+8,end)
-        let path = empty_path()
-        let _ = forward(db.odds,seq.view_of()[from..until],id,true,mut path)
+        let path = place(db.odds,seq.view_of()[from..until],id)
         if !path.states.is_empty() {
             h.start = from+path.start
             h.states = path.states
@@ -220,100 +241,195 @@ pub fn domains(db: Database, raw: [u8], threshold: i32) -> Vec<Domain> {
     hits
 }
 
-@derive(Copy)
-struct Weight { m: f64, ins: f64, del: f64 }
+/// Of the profiles that score nearly as well as the `best`, the one that explains the sequence best when all paths
+/// count. `first` is the one with the best single path.
+fn closest(db: Database, seq: [u8], scores: [i32;32], best: i32, first: u64) -> u64 {
+    let id = first
+    let high = -1e10f64
+    let turn = 0u64
+    while turn < 30 {
+        // The likely winner first, so that most of the others need only half of the work.
+        let k = if turn == 0 { first } else { turn-1 }
+        turn += 1
+        if (turn > 1 && k == first) || scores[k]+320 < best { continue }
+        let f = Flow.forward(db.odds,seq,k,false)
+        // What the composition explains is taken off, so the value cannot be above this.
+        if f.most() < high { continue }
+        let value = f.value(f.backward(db.odds,seq))
+        // Of equal ones, the first profile.
+        if value > high || (value == high && k < id) { high = value; id = k }
+    }
+    id
+}
 
-/// For close calls, sum competing alignment paths instead of ranking only the best one.
-fn forward(odds: [f64], seq: [u8], id: u64, decode: bool, mut path: Path) -> f64 {
-    let empty = Weight { m: 0.0, ins: 0.0, del: 0.0 }
-    let row = [empty;129]
+/// The most likely place of each residue when all paths count.
+fn place(odds: [f64], seq: [u8], id: u64) -> Path {
+    let f = Flow.forward(odds,seq,id,true)
+    let _ = f.backward(odds,seq)
+    optimal(f.matrix,f.gaps,f.before,f.after)
+}
+
+/// Sums over all paths of a profile. `matrix` has the weight of each residue at each place, and `total` is that of
+/// all paths. For [[place]] also those of the gaps, and what lies before and after each residue.
+///
+/// Two places are worked out at once. Only a deletion depends on the place before it in the same row, so that is done
+/// on its own. Every sum is taken in the order of the places, so the result has the same bits as one at a time.
+struct Flow {
+    base: u64, id: u64, total: f64, norm: f64, scale: f64, occ: [f64;130],
+    matrix: Vec<f64>, decode: bool, gaps: Vec<f64>, before: Vec<f64>, after: Vec<f64>,
+}
+
+@inline
+fn two(xs: [f64], at: u64) -> simd<f64,2> { std.simd.f64x2.load_slice(xs,at) }
+
+@inline
+fn times(x: simd<f64,2>, y: simd<f64,2>) -> simd<f64,2> { std.simd.f64x2.mul(x,y) }
+
+@inline
+fn plus(x: simd<f64,2>, y: simd<f64,2>) -> simd<f64,2> { std.simd.f64x2.add(x,y) }
+
+fn Flow.forward(odds: [f64], seq: [u8], id: u64, decode: bool) -> Flow {
     let base = id*28*129
-    let total = 0.0
-    let matrix = Vec.with_capacity<f64>(seq.len()*129)
-    let gaps: Vec<f64> = []
-    let after: Vec<f64> = []
-    let before: Vec<f64> = []
-    let occ = [0.0f64;129]
-    let norm = 0.0
-    occ[1] = 1.0-odds[base+23*129]
+    let way = odds[base+21*129..base+28*129]
+    let n = seq.len()
+    let f = Flow { base, id, total: 0.0, norm: 0.0, scale: 1.0+2.0/n.to_f64(), occ: [0.0;130], matrix: Vec.filled(n*129,0.0f64), decode, gaps: [], before: [], after: [] }
+    if decode { f.gaps = Vec.filled(n*129,0.0f64) }
+    f.occ[1] = 1.0-way[2*129]
     for p in 1..129u64 {
-        let t = base+21*129+p-1
-        if p > 1 { occ[p] = occ[p-1]*(odds[t]+odds[t+129])+(1.0-occ[p-1])*odds[t+645] }
-        norm += (129-p).to_f64()*occ[p]
+        if p > 1 { f.occ[p] = f.occ[p-1]*(way[p-1]+way[129+p-1])+(1.0-f.occ[p-1])*way[5*129+p-1] }
+        f.norm += (129-p).to_f64()*f.occ[p]
     }
-    let scale = 1.0+2.0/seq.len().to_f64()
-    for aa in seq {
-        if decode { gaps.push(0.0); after.push(total); before.push(0.0) }
-        matrix.push(0.0)
-        let emit = base+aa.to_u64()*129
-        let diag = empty
-        let left = empty
-        for p in 1..129u64 {
-            let up = row[p]
-            let t = base+21*129+p-1
-            let m = (occ[p]+diag.m*odds[t]+diag.ins*odds[t+387]+diag.del*odds[t+645])*odds[emit+p]*scale
-            let ins = (up.m*odds[t+130]+up.ins*odds[t+517])*scale
-            let del = left.m*odds[t+258]+left.del*odds[t+774]
-            if decode { gaps.push(ins) }
-            matrix.push(m)
-            total += m
-            left = Weight { m, ins, del }
-            row[p] = left
-            diag = up
+    let scale = std.simd.f64x2.splat(f.scale)
+    let occ: [f64] = f.occ
+    let total = 0.0f64
+    // Of the row above, places 0 to 128. Place 0 is always empty.
+    let ms: [f64;130] = [0.0;130]
+    let gs: [f64;130] = [0.0;130]
+    let ds: [f64;130] = [0.0;130]
+    for i in 0..n {
+        if decode { f.after.push(total); f.before.push(0.0) }
+        let emit = odds[base+seq[i].to_u64()*129..base+seq[i].to_u64()*129+129]
+        let out = f.matrix.slice_mut(i*129,i*129+129)
+        let new: [f64;130] = [0.0;130]
+        let gap: [f64;130] = [0.0;130]
+        let p = 1u64
+        while p < 129 {
+            let sum = plus(plus(plus(two(occ,p),times(two(ms,p-1),two(way,p-1))),times(two(gs,p-1),two(way,3*129+p-1))),times(two(ds,p-1),two(way,5*129+p-1)))
+            std.simd.f64x2.store_slice(times(times(sum,two(emit,p)),scale),mut new,p)
+            std.simd.f64x2.store_slice(times(plus(times(two(ms,p),two(way,129+p)),times(two(gs,p),two(way,4*129+p))),scale),mut gap,p)
+            p += 2
         }
+        let del = 0.0f64
+        for p in 1..129u64 {
+            del = new[p-1]*way[2*129+p-1]+del*way[6*129+p-1]
+            ds[p] = del
+            total += new[p]
+            out[p] = new[p]
+        }
+        ms = new
+        gs = gap
+        if decode { let _ = std.slice.copy_from(mut f.gaps.slice_mut(i*129,i*129+129),gap[0..129]) }
     }
-    // Posterior match counts determine how much of the score can be
-    // explained by the domain's amino-acid composition alone.
-    let counts = [0.0f64;129]
+    f.total = total
+    f
+}
+
+const TAU: [f64;29] = [-4.0459, -4.275, -4.2189, -4.211, -4.1537, -4.2537, -4.1241, -4.1161, -4.0946, -4.2557, -4.0734, -4.0651, -4.1096, -4.0083, -3.9208, -4.2202, -3.854, -3.8875, -4.3061, -4.2215, -4.1088, -4.4025, -4.3379, -4.3867, -4.3866, -4.4425, -4.1955, -4.3969, -3.9665]
+const SLOPE: [f64;29] = [0.71223, 0.71218, 0.71225, 0.7122, 0.71219, 0.71216, 0.71216, 0.71217, 0.71219, 0.71222, 0.71219, 0.71217, 0.71217, 0.71219, 0.71213, 0.71231, 0.71219, 0.71226, 0.71219, 0.71225, 0.71219, 0.71221, 0.71223, 0.71219, 0.71223, 0.71221, 0.71219, 0.71225, 0.71222]
+
+fn Flow.value(f: Flow, composition: f64) -> f64 {
+    SLOPE[f.id]*(std.f64.ln(f.total/f.norm) - std.f64.log1p(std.f64.exp(composition)/256.0) - 0.69314718*TAU[f.id])
+}
+
+/// At least [[Flow.value]], whatever the composition: what that takes off is never below 0, and rounding keeps the
+/// order of two numbers.
+fn Flow.most(f: Flow) -> f64 { SLOPE[f.id]*(std.f64.ln(f.total/f.norm) - 0.0 - 0.69314718*TAU[f.id]) }
+
+/// Goes back through the rows. Returns how much of the score the amino-acid composition of the domain alone explains,
+/// and for [[place]] turns the weights into shares of all paths instead.
+fn Flow.backward(mut f: Flow, odds: [f64], seq: [u8]) -> f64 {
+    let base = f.base
+    let way = odds[base+21*129..base+28*129]
+    let scale = std.simd.f64x2.splat(f.scale)
+    let one = std.simd.f64x2.splat(1.0)
+    let all = std.simd.f64x2.splat(f.total)
+    let total = f.total
+    let decode = f.decode
+    // Posterior match counts determine how much of the score can be explained by the domain's composition alone.
+    let counts: [f64;130] = [0.0;130]
     let freq = [0.0f64;21]
-    let length = 0.0
-    row = [empty;129]
-    let suffix = 0.0
+    let length = 0.0f64
+    let suffix = 0.0f64
+    // Of the row below, places 1 to 128. Place 129 is always empty.
+    let ms: [f64;131] = [0.0;131]
+    let gs: [f64;131] = [0.0;131]
     let i = seq.len()
     while i > 0 {
         i -= 1
-        if decode { before[i] = suffix; after[i] = after[i]/total }
-        let emit_next = if i+1 < seq.len() { base+seq[i+1].to_u64()*129 } else { base }
-        let right = empty
-        let diag = empty
-        let p = 129u64
-        let mass = 0.0
-        while p > 1 {
+        if decode { f.before[i] = suffix; f.after[i] = f.after[i]/total }
+        let after = if i+1 < seq.len() { base+seq[i+1].to_u64()*129 } else { base }
+        let emit = odds[after..after+129]
+        let weights = f.matrix.slice_mut(i*129,i*129+129)
+        // What the next residue adds, where place 128 has no next place.
+        let next: [f64;130] = [0.0;130]
+        let p = 1u64
+        while p < 127 {
+            std.simd.f64x2.store_slice(times(times(two(ms,p+1),two(emit,p+1)),scale),mut next,p)
+            p += 2
+        }
+        next[127] = ms[128]*emit[128]*f.scale
+        let new: [f64;131] = [0.0;131]
+        let gap: [f64;131] = [0.0;131]
+        p = 1
+        while p < 129 {
+            let below = two(gs,p)
+            let on = two(next,p)
+            std.simd.f64x2.store_slice(plus(plus(one,times(on,two(way,p))),times(times(below,two(way,129+p)),scale)),mut new,p)
+            std.simd.f64x2.store_slice(plus(times(on,two(way,3*129+p)),times(times(below,two(way,4*129+p)),scale)),mut gap,p)
+            p += 2
+        }
+        let del = 0.0f64
+        p = 128
+        while p > 0 {
+            new[p] = new[p]+del*way[2*129+p]
+            del = next[p]*way[5*129+p]+del*way[6*129+p]
             p -= 1
-            let down = row[p]
-            let t = base+21*129+p
-            let next = if p < 128 { diag.m*odds[emit_next+p+1]*scale } else { 0.0 }
-            let m = 1.0+next*odds[t]+down.ins*odds[t+129]*scale+right.del*odds[t+258]
-            let ins = next*odds[t+387]+down.ins*odds[t+516]*scale
-            let del = next*odds[t+645]+right.del*odds[t+774]
-            let posterior = matrix[i*129+p]*m/total
-            if decode {
-                matrix[i*129+p] = posterior
-                gaps[i*129+p] = gaps[i*129+p]*ins/total
-                suffix += occ[p]*odds[base+seq[i].to_u64()*129+p]*scale*m/total
+        }
+        let share: [f64;130] = [0.0;130]
+        p = 1
+        while p < 129 {
+            let part = std.simd.f64x2.div(times(two(weights,p),two(new,p)),all)
+            std.simd.f64x2.store_slice(part,mut share,p)
+            std.simd.f64x2.store_slice(plus(two(counts,p),part),mut counts,p)
+            p += 2
+        }
+        let mass = 0.0f64
+        p = 128
+        while p > 0 { mass += share[p]; p -= 1 }
+        if decode {
+            let own = odds[base+seq[i].to_u64()*129..base+seq[i].to_u64()*129+129]
+            let gaps = f.gaps.slice_mut(i*129,i*129+129)
+            p = 128
+            while p > 0 {
+                weights[p] = share[p]
+                gaps[p] = gaps[p]*gap[p]/total
+                suffix += f.occ[p]*own[p]*f.scale*new[p]/total
+                p -= 1
             }
-            counts[p] += posterior
-            mass += posterior
-            right = Weight { m, ins, del }
-            row[p] = right
-            diag = down
         }
         freq[seq[i].to_u64()] += mass
         length += mass
+        ms = new
+        gs = gap
     }
-    if decode {
-        path = optimal(matrix,gaps,before,after)
-        return 0.0
-    }
-    let composition = 0.0
+    if decode { return 0.0 }
+    let composition = 0.0f64
     for a in 0..20u64 {
-        let mix = 0.0
+        let mix = 0.0f64
         for p in 1..129u64 { mix += counts[p]*odds[base+a*129+p] }
         composition += freq[a]*std.f64.ln(mix/length)
     }
-    let tau: [f64;29] = [-4.0459, -4.275, -4.2189, -4.211, -4.1537, -4.2537, -4.1241, -4.1161, -4.0946, -4.2557, -4.0734, -4.0651, -4.1096, -4.0083, -3.9208, -4.2202, -3.854, -3.8875, -4.3061, -4.2215, -4.1088, -4.4025, -4.3379, -4.3867, -4.3866, -4.4425, -4.1955, -4.3969, -3.9665]
-    let slope: [f64;29] = [0.71223, 0.71218, 0.71225, 0.7122, 0.71219, 0.71216, 0.71216, 0.71217, 0.71219, 0.71222, 0.71219, 0.71217, 0.71217, 0.71219, 0.71213, 0.71231, 0.71219, 0.71226, 0.71219, 0.71225, 0.71219, 0.71221, 0.71223, 0.71219, 0.71223, 0.71221, 0.71219, 0.71225, 0.71222]
-    slope[id]*(std.f64.ln(total/norm) - std.f64.log1p(std.f64.exp(composition)/256.0) - 0.69314718*tau[id])
+    composition
 }
 
 /// Try an independent J-tail alignment after a long unaligned stretch.
@@ -372,7 +488,9 @@ fn smooth(mut states: Vec<u64>) {
 }
 
 struct Path { start: u64, states: Vec<u64> }
-fn empty_path() -> Path { Path { start: 0, states: [] } }
+
+@derive(Copy)
+struct Weight { m: f64, ins: f64, del: f64 }
 
 /// Maximise expected correct assignments, allowing unaligned flanks. Deletions
 /// consume no query letter and therefore collect no posterior reward.

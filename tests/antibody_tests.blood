@@ -70,3 +70,150 @@ test "an exact V prefix restores clipped residues and rejects alternatives" {
     assert !restore(ambiguous,'H',seq,mut start,mut labels)
     assert !restore(table,'K',seq,mut start,mut labels)
 }
+
+/// The sums of [[Flow]], a place at a time. With `decode` the path, and without it the value.
+fn forward_plainly(odds: [f64], seq: [u8], id: u64, decode: bool, mut path: Path) -> f64 {
+    let empty = Weight { m: 0.0, ins: 0.0, del: 0.0 }
+    let row = [empty;129]
+    let base = id*28*129
+    let total = 0.0
+    let matrix = Vec.with_capacity<f64>(seq.len()*129)
+    let gaps: Vec<f64> = []
+    let after: Vec<f64> = []
+    let before: Vec<f64> = []
+    let occ = [0.0f64;129]
+    let norm = 0.0
+    occ[1] = 1.0-odds[base+23*129]
+    for p in 1..129u64 {
+        let t = base+21*129+p-1
+        if p > 1 { occ[p] = occ[p-1]*(odds[t]+odds[t+129])+(1.0-occ[p-1])*odds[t+645] }
+        norm += (129-p).to_f64()*occ[p]
+    }
+    let scale = 1.0+2.0/seq.len().to_f64()
+    for aa in seq {
+        if decode { gaps.push(0.0); after.push(total); before.push(0.0) }
+        matrix.push(0.0)
+        let emit = base+aa.to_u64()*129
+        let diag = empty
+        let left = empty
+        for p in 1..129u64 {
+            let up = row[p]
+            let t = base+21*129+p-1
+            let m = (occ[p]+diag.m*odds[t]+diag.ins*odds[t+387]+diag.del*odds[t+645])*odds[emit+p]*scale
+            let ins = (up.m*odds[t+130]+up.ins*odds[t+517])*scale
+            let del = left.m*odds[t+258]+left.del*odds[t+774]
+            if decode { gaps.push(ins) }
+            matrix.push(m)
+            total += m
+            left = Weight { m, ins, del }
+            row[p] = left
+            diag = up
+        }
+    }
+    // Posterior match counts determine how much of the score can be
+    // explained by the domain's amino-acid composition alone.
+    let counts = [0.0f64;129]
+    let freq = [0.0f64;21]
+    let length = 0.0
+    row = [empty;129]
+    let suffix = 0.0
+    let i = seq.len()
+    while i > 0 {
+        i -= 1
+        if decode { before[i] = suffix; after[i] = after[i]/total }
+        let emit_next = if i+1 < seq.len() { base+seq[i+1].to_u64()*129 } else { base }
+        let right = empty
+        let diag = empty
+        let p = 129u64
+        let mass = 0.0
+        while p > 1 {
+            p -= 1
+            let down = row[p]
+            let t = base+21*129+p
+            let next = if p < 128 { diag.m*odds[emit_next+p+1]*scale } else { 0.0 }
+            let m = 1.0+next*odds[t]+down.ins*odds[t+129]*scale+right.del*odds[t+258]
+            let ins = next*odds[t+387]+down.ins*odds[t+516]*scale
+            let del = next*odds[t+645]+right.del*odds[t+774]
+            let posterior = matrix[i*129+p]*m/total
+            if decode {
+                matrix[i*129+p] = posterior
+                gaps[i*129+p] = gaps[i*129+p]*ins/total
+                suffix += occ[p]*odds[base+seq[i].to_u64()*129+p]*scale*m/total
+            }
+            counts[p] += posterior
+            mass += posterior
+            right = Weight { m, ins, del }
+            row[p] = right
+            diag = down
+        }
+        freq[seq[i].to_u64()] += mass
+        length += mass
+    }
+    if decode {
+        path = optimal(matrix,gaps,before,after)
+        return 0.0
+    }
+    let composition = 0.0
+    for a in 0..20u64 {
+        let mix = 0.0
+        for p in 1..129u64 { mix += counts[p]*odds[base+a*129+p] }
+        composition += freq[a]*std.f64.ln(mix/length)
+    }
+    let tau: [f64;29] = [-4.0459, -4.275, -4.2189, -4.211, -4.1537, -4.2537, -4.1241, -4.1161, -4.0946, -4.2557, -4.0734, -4.0651, -4.1096, -4.0083, -3.9208, -4.2202, -3.854, -3.8875, -4.3061, -4.2215, -4.1088, -4.4025, -4.3379, -4.3867, -4.3866, -4.4425, -4.1955, -4.3969, -3.9665]
+    let slope: [f64;29] = [0.71223, 0.71218, 0.71225, 0.7122, 0.71219, 0.71216, 0.71216, 0.71217, 0.71219, 0.71222, 0.71219, 0.71217, 0.71217, 0.71219, 0.71213, 0.71231, 0.71219, 0.71226, 0.71219, 0.71225, 0.71219, 0.71221, 0.71223, 0.71219, 0.71223, 0.71221, 0.71219, 0.71225, 0.71222]
+    slope[id]*(std.f64.ln(total/norm) - std.f64.log1p(std.f64.exp(composition)/256.0) - 0.69314718*tau[id])
+}
+
+/// A piece of a heavy chain and some letters around it, with a few changed.
+fn chain(mut random: std.Tape) -> Vec<u8> {
+    let real = b"QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGISWVRQAPGQGLEWMGWISAYNGNTNYAQKLQGRVTMTTDTSTSTAYMELRSLRSDDTAVYYCARDYYGSGSYWGQGTLVTVSS"
+    let letters = b"ACDEFGHIKLMNPQRSTVWY"
+    let from = random.pick(40)
+    let out: Vec<u8> = []
+    for _ in 0..random.pick(20) { out.push(letters[random.pick(20)]) }
+    for i in from..real.len() - random.pick(30) {
+        match random.pick(12) { 0 => out.push(letters[random.pick(20)]), 1 => {}, _ => out.push(real[i]) }
+    }
+    // As numbers, with 20 for anything else.
+    for i in 0..out.len() { let n = 20u8; for k in 0..20u64 { if letters[k] == out[i] { n = k.to_u8() } }; out[i] = n }
+    out
+}
+
+test "sums over all paths have the same bits as a place at a time, and choose the same profile" (seed: u64, mut random: std.Tape) {
+    let seqs: Vec<Vec<u8>> = []
+    for _ in 0..4u64 { seqs.push(chain(mut random)) }
+    let margin = random.pick(6).to_i32() * 400
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = profiles()?
+        let fine = std.tasks.par_map(seqs) { seq =>
+            let scores = [0i32;32]
+            for g in 0..2u64 { let some = screen(db,seq,g); for k in 0..16u64 { scores[g*16+k] = some[k].to_i32() } }
+            let best = 0i32
+            let first = 0u64
+            let same = true
+            for k in 0..29u64 {
+                // The screen finds the score of the best path.
+                same = same && scores[k] == trace(db,seq,k,0).score
+                if scores[k] > best { best = scores[k]; first = k }
+            }
+            // Random scores in the margin, so that all kinds of profiles come into question.
+            for k in 0..29u64 { if k != first { scores[k] = std.num.min(best,scores[k]+margin) } }
+            let id = first
+            let high = -1e10f64
+            let spare = Path { start: 0, states: [] }
+            for k in 0..29u64 {
+                let value = forward_plainly(db.odds,seq,k,false,mut spare)
+                let f = Flow.forward(db.odds,seq,k,false)
+                let most = f.most()
+                let mine = f.value(f.backward(db.odds,seq))
+                same = same && std.f64.to_bits(mine) == std.f64.to_bits(value) && !(mine > most)
+                if scores[k]+320 >= best && value > high { high = value; id = k }
+            }
+            let path = Path { start: 0, states: [] }
+            let _ = forward_plainly(db.odds,seq,first,true,mut path)
+            let placed = place(db.odds,seq,first)
+            same && closest(db,seq,scores,best,first) == id && placed.start == path.start && placed.states == path.states
+        }
+        assert !fine.contains(false)
+    }
+}

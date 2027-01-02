@@ -151,7 +151,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
             seqs.push(seq)
         }
         let groups: Vec<u64> = []
-        for g in 0..(ids.len() + 15) / 16 { groups.push(g) }
+        for g in 0..(ids.len() + 3) / 4 { groups.push(g) }
         let next = std.sync.Atomic.new(0u64)
         let crew = gyrase.search.crew(gyrase.command.threads(a.threads), groups.len())
         let parts = std.tasks.par_map_dynamic(crew, 1) { _ =>
@@ -160,7 +160,7 @@ pub fn run(a: Args, mut out: std.bytes.Bytes)
                 let g = next.fetch_add(1, .Relaxed)
                 if g >= groups.len() { break }
                 let text = std.bytes.Bytes.new()
-                for i in g * 16..std.num.min(g * 16 + 16, ids.len()) {
+                for i in g * 4..std.num.min(g * 4 + 4, ids.len()) {
                     write_record(db, table, ids[i], seqs[i], schemes, a.long, mut text)
                 }
                 mine.push((g, text))
