@@ -159,3 +159,33 @@ Against seqkit 2.14.0, four rounds, on a very busy machine. 700,000 reads of 150
 `seqkit stats -a` works out quartiles and a few more columns, so those three rows are not equal work. The other two are: the output is the same byte for byte. Statistics take 4 MB of memory for a file of any size.
 
 `align`, `kmers` and `protein` have not raced anybody yet.
+
+## Since 0.4.0
+
+The same output in less time: version 0.4.0 against the version after it, on the same laptop, 2 January 2027. Rounds are interleaved, and the numbers are medians of five (fewer for `kmers` and for `all-pairs` without a limit). The machine was busy, so processor cycles say more than seconds. The tables above were not timed again.
+
+| Command | Input | Fewer cycles | Time | Memory |
+|---|---|---:|---:|---:|
+| kmers | 60 million random letters | **25x** | 40 s to 0.62 s | 5,323 to 976 MB |
+| kmers | yeast, 12 million letters | **19x** | 5.7 s to 0.15 s | 1,263 to 242 MB |
+| kmers | *E. coli*, 4.6 million letters | **15x** | 1.7 s to 0.067 s | 388 to 160 MB |
+| kmers -k 31 | 200,000 reads, bgzip | 3.9x | 2.2 s to 0.13 s | 386 to 381 MB |
+| all-pairs --at-least 90 | 1,000 proteins in 40 families | **88x** | 0.31 s to 0.012 s | 10 to 7 MB |
+| all-pairs --at-least 80 | the same | **22x** | 0.69 s to 0.037 s | 12 to 8 MB |
+| all-pairs --dna --at-least 90 | 360 pieces of DNA, 600 to 1,400 letters | 7.0x | 0.96 s to 0.14 s | 9 to 9 MB |
+| all-pairs | the 1,000 proteins, every pair | 1.0x | 1.2 s to 1.2 s | 24 to 25 MB |
+| protein | 40,000 pieces of real proteins | **9.9x** | 0.23 s to 0.026 s | 6 to 6 MB |
+| align | one protein against 500 | 5.0x | 0.40 s to 0.017 s | 4 to 18 MB |
+| align --dna | 1,000 letters against 2,000 reads | 5.0x | 1.05 s to 0.033 s | 3 to 8 MB |
+| translate | 60 million letters, a quarter of the codons with an `N` | 5.3x | 0.18 s to 0.038 s | 108 to 68 MB |
+| translate -f 6 | yeast | 2.4x | 0.044 s to 0.020 s | 15 to 10 MB |
+| translate | 60 million random letters | 1.9x | 0.048 s to 0.027 s | 108 to 69 MB |
+| trim -m strict | 2,000 proteins by 400 columns | 3.2x | 0.083 s to 0.038 s | 7 to 31 MB |
+| trim -m strict | 600 proteins by 1,500 columns | 2.9x | 0.034 s to 0.018 s | 7 to 12 MB |
+| revcomp | 60 million random letters | 1.6x | 0.049 s to 0.032 s | 189 to 68 MB |
+| revcomp | reads, FASTQ | 1.3x | 0.058 s to 0.046 s | 6 to 5 MB |
+| antibody | 2,390 chains | 1.2x | 0.17 s to 0.13 s | 16 to 16 MB |
+| stats | reads, FASTQ packed with bgzip | 1.5x | 0.092 s to 0.031 s | 11 to 22 MB |
+| stats | 60 million letters, gzip | 1.1x | 0.087 s to 0.077 s | 171 to 72 MB |
+
+Where the time shrinks by more than the cycles, the work now runs on every core. `search`, `index`, `prune`, `dedup` and the other methods of `trim` take as long as before.

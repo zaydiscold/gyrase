@@ -9,6 +9,7 @@ Notes from building gyrase, 22 and 23 December 2026. Timings are in [benchmarks.
 - [Antibodies: where ANARCI and gyrase differ](#antibodies)
 - [All pairs: where EMBOSS scores too low](#all-pairs)
 - [A pI below 4.05](#a-pi-below-405)
+- [Making the rest as fast as the search](#making-the-rest-as-fast-as-the-search)
 - [Blood 0.0.19](#blood-0019)
 - [Blood 0.0.30](#blood-0030)
 
@@ -98,6 +99,29 @@ p = I("DDEEDDEE"); p.pi(), p.charge_at_pH(p.pi())   # 4.05, and a charge of -2.3
 
 gyrase uses the same constants and looks from 0 to 14. In Biopython, starting `pi()` with `min_=0, max_=14` does it. It was reported in [biopython#5312](https://github.com/biopython/biopython/issues/5312).
 
+## Making the rest as fast as the search
+
+After 0.4.0 we went through the other commands, with one rule: every byte of the output stays. The numbers are in [benchmarks.md](benchmarks.md#since-040). What paid off:
+
+- **Counting k-mers by sorting.** A hash table misses the cache at every letter, and sixty million random letters needed 5 GB. Dealing the k-mers out into 256 heaps by their first letters, and sorting each heap in the cache, takes a twentieth of the cycles and a fifth of the memory.
+- **Aligning eight rows at a time.** Each row of a strip lies one column behind the one above. So the eight cells of a step do not depend on each other, and every cell gets the value and the mark that it would get alone. Ties break as before.
+- **Ruling pairs out for `all-pairs --at-least`.** The letters that two proteins share limit how many columns can be identical. Words of three letters say more: each column that differs breaks at most three of them. At 80% the letters alone rule out few strangers, and the words nearly all.
+- **Newton instead of halving for the pI.** The charge just below and just above the answer must have the right sign, by much more than rounding can change. If the three decimals agree in between, they are the ones that halving gives. If not, in one protein of 2,500, halving decides.
+- **Looking codons up.** A table of all 4,096 triples of base sets replaced a loop over 64 codons for each codon with an `N`, and plain codons go sixteen at a time.
+
+And what did not, or not as much as hoped:
+
+- **Keeping the compiled kernel for the graphics chip.** We took the 40 ms at the start of a search for compiling. Of 36 ms, 32 go to `MTLCreateSystemDefaultDevice`, before any kernel is involved. macOS remembers the compiled kernel itself, and hands it over in 1 to 2 ms. A library compiled beforehand opens no faster.
+- **Sums that have to keep every bit.** `trim` and `antibody` add up fractions, and a sum in another order differs in its last bits. So the order is fixed, and each addition has to wait for the one before. Independent columns can still go side by side, which made `trim` three times faster. In `antibody` half of the instructions went, but only a fifth of the time.
+- **K-mers of a single letter repeated.** Fifteen million times `A` is the one input that got slower, 0.12 s of processor time instead of 0.04: the table had only one slot to go to, and sorting does not know that.
+- **Plain DNA in `translate`, and `stats`.** What is left is reading the file and copying the lines.
+
+Ideas that we measured or worked out, and left alone because each is worth less than a third:
+
+- In `all-pairs`, packing the two counters of a cell into one number. It only works when the shorter sequence has up to 255 letters, and saves a fifth of the instructions there.
+- In `antibody`, summing over the paths of several profiles at a time. That is a quarter of the work.
+- Loading Metal only for a search. Every command spends about 3 ms on it at the start.
+
 ## Blood 0.0.19
 
 Blood is pre-alpha, and this was a real program for it to chew on. What we met:
@@ -109,6 +133,8 @@ Blood is pre-alpha, and this was a real program for it to chew on. What we met:
 - **A struct that borrows a slice passes `blood check`, but not `blood build`,** once it goes into a `Vec`: `function returns a borrowed register as owned`. Owning a copy avoids it.
 - **A rotation by a variable goes through memory.** `alignr(a, b, k)` is one instruction when `k` is known beforehand. In a loop over `[8, 4, 2, 1]` it was a sixth of our running time.
 
+- **A call inside a hot loop is dear, even one that never happens.** Writing to a `Vec` in a field checks each time whether the buffer may be written to, and that check is a call. All vectors are then saved around it. Passing plain slices to a function of its own, and making its first and last steps elsewhere, halved the instructions of `align`.
+
 What we liked: vectors, threads and tests on random input all come with the language, and the hot loops come out as tight as we could have written them by hand.
 
 ## Blood 0.0.30
@@ -116,5 +142,5 @@ What we liked: vectors, threads and tests on random input all come with the lang
 Every command gives the same bytes as before. What changed on the way from 0.0.19:
 
 - **Our reports are in.** Commands in a tuple variant and `Option<Handle>` from a C function were both fixed. So was the struct that borrows a slice and goes into a `Vec`.
-- **A large buffer costs more to grow on a Mac.** In 0.0.24 and later a buffer above 2 MB is copied when it grows, and for a moment both copies count. [That is on purpose](https://github.com/anomalyco/blood/pull/3591): growing it in place left memory behind when a program read many files. A sequence of 60 million letters took `kmers` from 66 MB to 164 MB. gyrase now asks for room once, from the size of the file, and is back at 68 MB. A gzipped file does not say how large it gets, so there it still takes 165 MB.
+- **A large buffer costs more to grow on a Mac.** In 0.0.24 and later a buffer above 2 MB is copied when it grows, and for a moment both copies count. [That is on purpose](https://github.com/anomalyco/blood/pull/3591): growing it in place left memory behind when a program read many files. A sequence of 60 million letters took `kmers` from 66 MB to 164 MB. gyrase now asks for room once, from the size of the file, and is back at 68 MB. A gzipped file does not say how large it gets, so there gyrase goes by how much the first part grew. That brings 165 MB down to 71. From a gzipped pipe it still takes 165, because nobody knows how much is to come.
 - **Tests that use `Tasks.Deterministic` run in Blood's test VM,** which stops at 64 MB. In 0.0.30 there is no way to raise that ([blood#9310](https://github.com/anomalyco/blood/issues/9310)); a later version [gets one](https://github.com/anomalyco/blood/pull/14165). Five of ours loaded a library hundreds of times, and were refused. They run on `PoolTasks` now, with every case they had.
